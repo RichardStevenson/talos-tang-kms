@@ -1,0 +1,19 @@
+name: talos-tang-kms
+container:
+  # Talos initially grants extension containers host capabilities. Run the
+  # adapter unprivileged, retaining just the right to bind loopback port 405.
+  entrypoint: /usr/bin/setpriv
+  args:
+    - --reuid=65532
+    - --regid=65532
+    - --clear-groups
+    - --bounding-set=-all,+net_bind_service
+    - --inh-caps=-all,+net_bind_service
+    - --ambient-caps=-all,+net_bind_service
+    - --no-new-privs
+    - /usr/local/bin/talos-tang-kms
+# The system container runner mounts the host's network files. No machine
+# configuration, disk mount, Kubernetes service, or CRI dependency is needed.
+depends:
+  - network: [etcfiles]
+restart: always

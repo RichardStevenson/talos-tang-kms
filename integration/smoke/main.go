@@ -1,27 +1,26 @@
-// Command smoke verifies KMS enrollment and recovery on a disposable LUKS2 file.
+// Command smoke checks Talos-format KMS tokens on a disposable LUKS2 file.
 package main
 
 import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 
 	"github.com/siderolabs/kms-client/api/kms"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
+
+const disk = "/fixture/volume.luks2"
 
 func main() {
 	if err := run(); err != nil {
@@ -31,54 +30,73 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) != 6 {
-		return errors.New("usage: smoke {enroll|add-slot|verify-old|verify-new|expect-old-denied} host:port certificate-directory node-uuid disk-fixture")
+	if len(os.Args) != 2 {
+		return errors.New("usage: smoke {enroll|verify|stock|unavailable|reject-seal}")
 	}
-	mode, target, certs, node, disk := os.Args[1], os.Args[2], os.Args[3], os.Args[4], os.Args[5]
-	pair, err := tls.LoadX509KeyPair(filepath.Join(certs, "client.crt"), filepath.Join(certs, "client.key"))
-	if err != nil {
-		return err
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if os.Args[1] == "stock" {
+		blob, err := readToken(ctx)
+		if err != nil {
+			return err
+		}
+		key, err := command(ctx, blob, "clevis", "decrypt")
+		if err != nil {
+			return err
+		}
+		return verifySlot(ctx, key)
 	}
-	pem, err := os.ReadFile(filepath.Join(certs, "ca.crt"))
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pem) {
-		return errors.New("invalid CA certificate")
-	}
-	config := &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(credentials.NewTLS(config)))
+
+	conn, err := grpc.NewClient("127.0.0.1:405", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	client := kms.NewKMSServiceClient(conn)
 
-	switch mode {
-	case "enroll":
-		return enroll(client, node, disk, "0")
-	case "add-slot":
-		return enroll(client, node, disk, "1")
-	case "verify-old":
-		return verifySlot(client, node, disk, "0")
-	case "verify-new":
-		return verifySlot(client, node, disk, "1")
-	case "expect-old-denied":
-		_, err := recoverKey(client, node, disk, "0")
-		if status.Code(err) != codes.PermissionDenied {
-			return fmt.Errorf("expected old KMS token to be denied after retirement, got %v", err)
+	switch os.Args[1] {
+	case "enroll", "reject-seal":
+		secret := make([]byte, 32)
+		defer clear(secret)
+		if _, err := rand.Read(secret); err != nil {
+			return err
 		}
-		return nil
+		sealed, err := client.Seal(ctx, &kms.Request{NodeUuid: "d6660513-e005-4c98-a313-927b99ecf290", Data: secret}, grpc.WaitForReady(true))
+		if os.Args[1] == "reject-seal" {
+			return expectBackendFailure(err)
+		}
+		if err != nil {
+			return fmt.Errorf("seal: %w", err)
+		}
+		return enroll(ctx, secret, sealed.Data)
+	case "verify", "unavailable":
+		blob, err := readToken(ctx)
+		if err != nil {
+			return err
+		}
+		// Use a different UUID. Recovery is deliberately bound only to Tang.
+		recovered, err := client.Unseal(ctx, &kms.Request{NodeUuid: "77149fb0-f195-4d17-beb2-d62b360c1fd9", Data: blob}, grpc.WaitForReady(true))
+		if os.Args[1] == "unavailable" {
+			return expectBackendFailure(err)
+		}
+		if err != nil {
+			return fmt.Errorf("unseal: %w", err)
+		}
+		return verifySlot(ctx, recovered.Data)
 	default:
 		return errors.New("unknown smoke operation")
 	}
 }
 
-// Talos stores its sealedData field in go-blockdevice's UserData envelope.
-// The empty keyslots array and the capitalization of UserData are significant.
-// See siderolabs/go-blockdevice v2.0.37 encryption/luks/token.go and
-// siderolabs/talos internal/pkg/encryption/keys/{kms,token}.go.
+func expectBackendFailure(err error) error {
+	// Distinguish a Tang failure returned by a running KMS from a dead RPC listener.
+	if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "Tang operation failed" {
+		return fmt.Errorf("expected an unavailable Tang backend from the live KMS, got %v", err)
+	}
+	return nil
+}
+
+// The LUKS2 token shape used by Talos/go-blockdevice.
 type diskToken struct {
 	UserData struct {
 		SealedData []byte `json:"sealedData"`
@@ -87,84 +105,43 @@ type diskToken struct {
 	Keyslots []string `json:"keyslots"`
 }
 
-func newVolume(disk string) error {
-	// Create a new regular file before invoking a formatter. Never format an
-	// existing path, including devices and symlinks.
+func enroll(ctx context.Context, secret, blob []byte) error {
+	if len(blob) == 0 || bytes.Contains(blob, secret) {
+		return errors.New("invalid sealed token")
+	}
+	// Never format an existing file, symlink or device.
 	f, err := os.OpenFile(disk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	if err := f.Truncate(64 << 20); err != nil {
-		_ = f.Close()
+		f.Close()
 		return err
 	}
-	return f.Close()
-}
+	if err := f.Close(); err != nil {
+		return err
+	}
 
-func enroll(client kms.KMSServiceClient, node, disk, slot string) error {
-	var oldKey []byte
-	var err error
-	if slot == "0" {
-		if err = newVolume(disk); err != nil {
-			return err
-		}
-	} else {
-		// Use the existing volume's persisted token, as Talos does when adding
-		// an independent key slot. recoverKey requires a regular-file fixture.
-		oldKey, err = recoverKey(client, node, disk, "0")
-		if err != nil {
-			return err
-		}
-		defer clear(oldKey)
-	}
-	passphrase := make([]byte, 32)
-	if _, err := rand.Read(passphrase); err != nil {
-		return err
-	}
-	defer clear(passphrase)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	sealed, err := client.Seal(ctx, &kms.Request{NodeUuid: node, Data: passphrase}, grpc.WaitForReady(true))
-	if err != nil {
-		return fmt.Errorf("seal: %w", err)
-	}
-	if len(sealed.Data) == 0 || bytes.Contains(sealed.Data, passphrase) {
-		return errors.New("invalid sealed token")
-	}
 	// Talos uses padded base64 of the original 32 bytes for the LUKS slot.
-	key := []byte(base64.StdEncoding.EncodeToString(passphrase))
+	key := base64.StdEncoding.AppendEncode(nil, secret)
 	defer clear(key)
-	if slot == "0" {
-		_, err = cryptsetup(key, "luksFormat", "--batch-mode", "--type", "luks2", "--key-slot", slot, "--key-file=-", "--pbkdf", "argon2id", "--pbkdf-memory", "32768", "--pbkdf-force-iterations", "4", disk)
-	} else {
-		// cryptsetup reads the two keys sequentially from stdin using the
-		// explicit byte lengths, matching go-blockdevice LUKS.AddKey.
-		combined := append(bytes.Clone(oldKey), key...)
-		defer clear(combined)
-		_, err = cryptsetup(combined, "luksAddKey", disk, "--batch-mode", "--key-slot", slot, "--key-file=-", fmt.Sprintf("--keyfile-size=%d", len(oldKey)), "--new-keyfile=-", fmt.Sprintf("--new-keyfile-size=%d", len(key)), "--pbkdf", "argon2id", "--pbkdf-memory", "32768", "--pbkdf-force-iterations", "4")
-	}
+	_, err = command(ctx, key, "cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2",
+		"--key-slot", "0", "--key-file=-", "--pbkdf", "argon2id", "--pbkdf-memory", "32768", "--pbkdf-force-iterations", "4", disk)
 	if err != nil {
 		return err
 	}
 	token := diskToken{Type: "sideroKMS", Keyslots: []string{}}
-	token.UserData.SealedData = sealed.Data
+	token.UserData.SealedData = blob
 	encoded, err := json.Marshal(token)
 	if err != nil {
 		return err
 	}
-	_, err = cryptsetup(encoded, "token", "import", disk, "--token-id", slot, "--json-file=-")
+	_, err = command(ctx, encoded, "cryptsetup", "token", "import", disk, "--token-id", "0", "--json-file=-")
 	return err
 }
 
-func recoverKey(client kms.KMSServiceClient, node, disk, slot string) ([]byte, error) {
-	info, err := os.Lstat(disk)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("disk fixture must be a regular file")
-	}
-	encoded, err := cryptsetup(nil, "token", "export", disk, "--token-id", slot, "--json-file=-")
+func readToken(ctx context.Context) ([]byte, error) {
+	encoded, err := command(ctx, nil, "cryptsetup", "token", "export", disk, "--token-id", "0", "--json-file=-")
 	if err != nil {
 		return nil, err
 	}
@@ -173,43 +150,29 @@ func recoverKey(client kms.KMSServiceClient, node, disk, slot string) ([]byte, e
 		return nil, err
 	}
 	if token.Type != "sideroKMS" || token.Keyslots == nil || len(token.Keyslots) != 0 || len(token.UserData.SealedData) == 0 {
-		return nil, errors.New("invalid exported Talos token")
+		return nil, errors.New("invalid Talos token metadata")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	recovered, err := client.Unseal(ctx, &kms.Request{NodeUuid: node, Data: token.UserData.SealedData}, grpc.WaitForReady(true))
-	if err != nil {
-		return nil, err
-	}
-	if len(recovered.Data) != 32 {
-		return nil, errors.New("wrong recovered passphrase size")
-	}
-	defer clear(recovered.Data)
-	return []byte(base64.StdEncoding.EncodeToString(recovered.Data)), nil
+	return token.UserData.SealedData, nil
 }
 
-func verifySlot(client kms.KMSServiceClient, node, disk, slot string) error {
-	key, err := recoverKey(client, node, disk, slot)
-	if err != nil {
-		return err
+func verifySlot(ctx context.Context, secret []byte) error {
+	defer clear(secret)
+	if len(secret) != 32 {
+		return errors.New("wrong recovered secret size")
 	}
+	key := base64.StdEncoding.AppendEncode(nil, secret)
 	defer clear(key)
-	_, err = cryptsetup(key, "luksOpen", "--test-passphrase", "--key-slot", slot, "--key-file=-", disk)
-	if err == nil {
-		fmt.Printf("Recovered the persisted token for LUKS2 slot %s and verified its passphrase\n", slot)
-	}
+	_, err := command(ctx, key, "cryptsetup", "luksOpen", "--test-passphrase", "--key-slot", "0", "--key-file=-", disk)
 	return err
 }
 
-func cryptsetup(input []byte, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "cryptsetup", args...)
+func command(ctx context.Context, input []byte, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("cryptsetup %s: %w", args[0], err)
+		return nil, fmt.Errorf("%s %s: %w", name, args[0], err)
 	}
 	return out, nil
 }

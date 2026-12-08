@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,13 +11,6 @@ import (
 	api "github.com/siderolabs/kms-client/api/kms"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-)
-
-const (
-	nodeA = "00112233-4455-6677-8899-aabbccddeeff"
-	nodeB = "00112233-4455-6677-8899-aabbccddee00"
-	ringA = `{"active":"a","keys":{"a":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}`
-	ringB = `{"active":"b","keys":{"a":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","b":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}`
 )
 
 type testBackend struct {
@@ -32,26 +22,7 @@ func (b testBackend) Unseal(ctx context.Context, data []byte) ([]byte, error) {
 	return b.unseal(ctx, data)
 }
 
-func allow(context.Context, string) bool                   { return true }
 func identity(_ context.Context, b []byte) ([]byte, error) { return b, nil }
-
-func keyfile(t *testing.T, cfg string) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), "keyring.json")
-	if err := os.WriteFile(p, []byte(cfg), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-func service(t *testing.T, ring string, b Backend, auth func(context.Context, string) bool) *Service {
-	t.Helper()
-	s, err := New(b, keyfile(t, ring), auth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 func requireCode(t *testing.T, err error, want codes.Code) {
 	t.Helper()
@@ -60,84 +31,47 @@ func requireCode(t *testing.T, err error, want codes.Code) {
 	}
 }
 
-func TestEnvelopeIdentityAndRotation(t *testing.T) {
+func TestUnchangedClevisTokenAndNoNodeBinding(t *testing.T) {
 	ctx := context.Background()
-	plain := bytes.Repeat([]byte{0xd7}, 32)
-	r := &api.Request{NodeUuid: strings.ToUpper(nodeA), Data: plain}
-	b := testBackend{identity, identity}
-	s := service(t, ringA, b, func(_ context.Context, node string) bool { return node == nodeA })
-	original, err := s.Seal(ctx, r)
-	if err != nil {
-		t.Fatal(err)
+	passphrase := bytes.Repeat([]byte{0xd7}, passphraseSize)
+	token := []byte("protected..iv.ciphertext.tag")
+	backend := testBackend{
+		seal: func(_ context.Context, got []byte) ([]byte, error) {
+			if !bytes.Equal(got, passphrase) {
+				t.Fatal("Talos passphrase was changed before encryption")
+			}
+			return token, nil
+		},
+		unseal: func(_ context.Context, got []byte) ([]byte, error) {
+			if !bytes.Equal(got, token) {
+				t.Fatal("Clevis token was changed before recovery")
+			}
+			return passphrase, nil
+		},
 	}
-	another, err := s.Seal(ctx, r)
-	if err != nil {
-		t.Fatal(err)
+	sealed, err := New(backend).Seal(ctx, &api.Request{NodeUuid: "first-node", Data: passphrase})
+	if err != nil || !bytes.Equal(sealed.GetData(), token) {
+		t.Fatalf("expected the unchanged Clevis token: %v", err)
 	}
-	if bytes.Equal(original.Data, another.Data) || bytes.Contains(original.Data, plain) {
-		t.Fatal("envelope failed to randomize or protect content")
+	recovered, err := New(backend).Unseal(ctx, &api.Request{NodeUuid: "replacement-node", Data: sealed.Data})
+	if err != nil || !bytes.Equal(recovered.GetData(), passphrase) {
+		t.Fatalf("recover on a replacement node: %v", err)
 	}
-	rotated := service(t, ringB, b, allow)
-	r = &api.Request{NodeUuid: nodeA, Data: original.Data}
-	got, err := rotated.Unseal(ctx, r)
-	if err != nil || !bytes.Equal(got.GetData(), plain) {
-		t.Fatalf("recover old key: %v", err)
-	}
-	newToken, err := rotated.Seal(ctx, &api.Request{NodeUuid: nodeA, Data: plain})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Data = newToken.Data
-	_, err = s.Unseal(ctx, r)
-	requireCode(t, err, codes.PermissionDenied)
-}
-
-// Even aliases of the same AES key must not allow key-ID substitution.
-func TestKeyIDBinding(t *testing.T) {
-	ring := strings.Replace(ringB, "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1)
-	s := service(t, ring, testBackend{identity, nil}, allow)
-	token, err := s.Seal(context.Background(), &api.Request{NodeUuid: nodeA, Data: make([]byte, 32)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	token.Data[len(envelopeMagic)+1] = 'a'
-	_, err = s.Unseal(context.Background(), &api.Request{NodeUuid: nodeA, Data: token.Data})
-	requireCode(t, err, codes.PermissionDenied)
-}
-
-func TestRejectBeforeTang(t *testing.T) {
-	ctx := context.Background()
-	s := service(t, ringA, testBackend{identity, func(context.Context, []byte) ([]byte, error) { t.Fatalf("backend reached"); return nil, nil }}, allow)
-	token, err := s.Seal(ctx, &api.Request{NodeUuid: nodeA, Data: make([]byte, 32)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.Unseal(ctx, &api.Request{NodeUuid: nodeB, Data: token.Data})
-	requireCode(t, err, codes.PermissionDenied)
-	modified := bytes.Clone(token.Data)
-	modified[len(modified)-1] ^= 1
-	for _, data := range [][]byte{nil, []byte("foreign"), modified, token.Data[:7]} {
-		_, err = s.Unseal(ctx, &api.Request{NodeUuid: nodeA, Data: data})
-		requireCode(t, err, codes.PermissionDenied)
-	}
-	denied := service(t, ringA, testBackend{}, func(context.Context, string) bool { return false })
-	_, err = denied.Seal(ctx, &api.Request{NodeUuid: nodeA, Data: make([]byte, 32)})
-	requireCode(t, err, codes.PermissionDenied)
-	_, err = denied.Unseal(ctx, &api.Request{NodeUuid: nodeA, Data: token.Data})
-	requireCode(t, err, codes.PermissionDenied)
 }
 
 func TestBoundsAndBackendFailures(t *testing.T) {
 	ctx := context.Background()
 	plain := make([]byte, 32)
-	r := &api.Request{NodeUuid: nodeA, Data: plain}
-	s := service(t, ringA, testBackend{identity, identity}, allow)
-	for _, req := range []*api.Request{nil, {NodeUuid: nodeA, Data: plain[:31]}, {NodeUuid: "invalid", Data: plain}} {
+	r := &api.Request{Data: plain}
+	s := New(testBackend{identity, identity})
+	for _, req := range []*api.Request{nil, {Data: plain[:31]}, {Data: make([]byte, 33)}} {
 		_, err := s.Seal(ctx, req)
 		requireCode(t, err, codes.InvalidArgument)
 	}
-	_, err := s.Unseal(ctx, &api.Request{NodeUuid: nodeA, Data: make([]byte, maxTokenSize+1)})
-	requireCode(t, err, codes.InvalidArgument)
+	for _, req := range []*api.Request{nil, {}, {Data: make([]byte, maxTokenSize+1)}} {
+		_, err := s.Unseal(ctx, req)
+		requireCode(t, err, codes.InvalidArgument)
+	}
 	checkDeadline := func(ctx context.Context) {
 		d, ok := ctx.Deadline()
 		if !ok || time.Until(d) > operationTimeout {
@@ -150,8 +84,8 @@ func TestBoundsAndBackendFailures(t *testing.T) {
 		err  error
 		code codes.Code
 	}{
-		{maxTokenSize - 34, nil, codes.OK}, // magic + id length + one-byte ID + GCM overhead = 34
-		{maxTokenSize - 33, nil, codes.FailedPrecondition}, {0, nil, codes.FailedPrecondition}, {0, backendFailure, codes.Unavailable},
+		{maxTokenSize, nil, codes.OK},
+		{maxTokenSize + 1, nil, codes.FailedPrecondition}, {0, nil, codes.FailedPrecondition}, {0, backendFailure, codes.Unavailable},
 	} {
 		s.backend = testBackend{seal: func(ctx context.Context, _ []byte) ([]byte, error) {
 			checkDeadline(ctx)
@@ -179,7 +113,7 @@ func TestBoundsAndBackendFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = s.Unseal(ctx, &api.Request{NodeUuid: nodeA, Data: token.Data})
+		_, err = s.Unseal(ctx, &api.Request{Data: token.Data})
 		requireCode(t, err, tc.code)
 		if strings.Contains(err.Error(), backendFailure.Error()) {
 			t.Fatal("leaked backend detail")
@@ -208,19 +142,8 @@ func TestAdmissionReservesRecoveryCapacity(t *testing.T) {
 			return block(c, data)
 		}
 	}
-	s := service(t, ringA, testBackend{block, unseal}, allow)
-	issuer := service(t, ringA, testBackend{identity, identity}, allow)
-	request := func(node string, op operation) *api.Request {
-		r := &api.Request{NodeUuid: node, Data: make([]byte, passphraseSize)}
-		if op == unsealCall {
-			token, err := issuer.Seal(ctx, r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.Data = token.Data
-		}
-		return r
-	}
+	s := New(testBackend{block, unseal})
+	r := &api.Request{Data: make([]byte, passphraseSize)}
 	call := func(c context.Context, r *api.Request, op operation) error {
 		if op == sealCall {
 			_, err := s.Seal(c, r)
@@ -229,9 +152,8 @@ func TestAdmissionReservesRecoveryCapacity(t *testing.T) {
 		_, err := s.Unseal(c, r)
 		return err
 	}
-	start := func(node string, op operation) {
+	start := func(op operation) {
 		t.Helper()
-		r := request(node, op)
 		go func() { finished <- call(ctx, r, op) }()
 		select {
 		case <-started:
@@ -241,64 +163,50 @@ func TestAdmissionReservesRecoveryCapacity(t *testing.T) {
 			t.Fatal("backend did not start")
 		}
 	}
-	reject := func(node string, op operation) {
+	reject := func(op operation) {
 		t.Helper()
 		c, stop := context.WithTimeout(ctx, time.Second)
 		defer stop()
-		requireCode(t, call(c, request(node, op), op), codes.ResourceExhausted)
+		requireCode(t, call(c, r, op), codes.ResourceExhausted)
 	}
-	for range maxPerNode {
-		start(nodeA, sealCall)
+	for range maxSeals {
+		start(sealCall)
 	}
-	// Both methods and alternate casing share one node's allowance.
-	reject(strings.ToUpper(nodeA), sealCall)
-	reject(nodeA, unsealCall)
-	for i := maxPerNode; i < maxSeals; i++ {
-		start(fmt.Sprintf("10000000-0000-0000-0000-%012x", i), sealCall)
-	}
-	reject(nodeB, sealCall)
+	reject(sealCall)
 	completeRecovery <- struct{}{}
-	plain, err := s.Unseal(ctx, request(nodeB, unsealCall))
+	plain, err := s.Unseal(ctx, r)
 	if err != nil || !bytes.Equal(plain.GetData(), make([]byte, passphraseSize)) {
 		t.Fatalf("recovery during full Seal load: %v", err)
 	}
 	for i := maxSeals; i < maxConcurrent; i++ {
-		start(fmt.Sprintf("20000000-0000-0000-0000-%012x", i), unsealCall)
+		start(unsealCall)
 	}
-	reject(nodeB, unsealCall)
+	reject(unsealCall)
 	cancel()
 	for range maxConcurrent {
 		requireCode(t, <-finished, codes.Canceled)
 	}
-	// All cancelled requests finished. Previously saturated nodes can enter again.
+	// Completion and cancellation both release capacity.
 	s.backend = testBackend{identity, identity}
-	if _, err := s.Seal(context.Background(), &api.Request{NodeUuid: nodeA, Data: make([]byte, passphraseSize)}); err != nil {
+	if _, err := s.Seal(context.Background(), &api.Request{Data: make([]byte, passphraseSize)}); err != nil {
 		t.Fatal(err)
 	}
-	if s.calls.total != 0 || s.calls.seals != 0 || len(s.calls.byNode) != 0 {
+	if s.calls.total != 0 || s.calls.seals != 0 {
 		t.Fatal("admission state leaked after completion")
 	}
 }
 
 func TestRecoveryCanUseAllCapacity(t *testing.T) {
-	a := admission{byNode: make(map[string]int)}
+	a := admission{}
 	for i := range maxConcurrent {
-		if !a.acquire(fmt.Sprint(i), unsealCall) {
+		if !a.acquire(unsealCall) {
 			t.Fatalf("unused recovery capacity at %d", i)
 		}
 	}
-	if a.acquire("extra", unsealCall) {
+	if a.acquire(unsealCall) {
 		t.Fatal("exceeded shared backend limit")
 	}
-	for i := range maxConcurrent {
-		a.release(fmt.Sprint(i), unsealCall)
-	}
-}
-
-func TestKeyringValidation(t *testing.T) {
-	for _, cfg := range []string{`{}`, `{"active":"a","keys":{}}`, `{"active":"bad id","keys":{"bad id":"AA=="}}`, ringA + " {}", strings.Replace(ringA, `"active":"a"`, `"active":"b","active":"a"`, 1), strings.Replace(ringA, `"a":"AA`, `"a":"wA==","a":"AA`, 1), strings.Replace(ringA, `"active"`, `"typo"`, 1)} {
-		if _, _, err := loadKeyring(keyfile(t, cfg)); err == nil {
-			t.Fatalf("accepted invalid config %q", cfg)
-		}
+	for range maxConcurrent {
+		a.release(unsealCall)
 	}
 }

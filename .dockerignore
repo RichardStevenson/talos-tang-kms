@@ -3,5 +3,7 @@
 !cmd/**
 !internal
 !internal/**
+!extension
+!extension/**
 !go.mod
 !go.sum
