@@ -42,7 +42,7 @@ url="http://10.0.2.2:$(cat "$work/fixture-port")"
 # The metal disk image contains boot assets; Talos discovers the empty STATE slot
 # at first boot and provisions it from the HTTP config. The second VM gets no config.
 docker run --rm --user "$(id -u):$(id -g)" -v "$work:/out" "ghcr.io/siderolabs/talosctl:$version" \
-  gen config tang-test https://127.0.0.1:6443 --output-dir /out --with-docs=false --with-examples=false
+  gen config tang-test https://127.0.0.1:6443 --install-disk /dev/vda --output-dir /out --with-docs=false --with-examples=false
 cat >> "$work/worker.yaml" <<'YAML'
 ---
 apiVersion: v1alpha1
@@ -130,7 +130,9 @@ state_dev=$(lsblk -nrpo NAME,PARTLABEL "$loop" | awk '$2 == "STATE" {print $1}')
 [[ -b "$state_dev" ]]
 sudo cryptsetup luksDump --dump-json-metadata "$state_dev" | jq -e '
   (.keyslots | keys == ["0"]) and
-  ([.tokens[] | select(.type == "sideroKMS" and .keyslots == ["0"])] | length == 1)
+  (.tokens | keys == ["0"]) and
+  (.tokens["0"].type == "sideroKMS") and
+  (.tokens["0"].UserData.sealedData | @base64d | split(".") | length == 5)
 ' >/dev/null
 sudo losetup -d "$loop"
 loop=
