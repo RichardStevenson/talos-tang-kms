@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	api "github.com/siderolabs/kms-client/api/kms"
@@ -14,9 +15,13 @@ import (
 )
 
 const (
-	passphraseSize   = 32
-	maxTokenSize     = 4096
-	maxConcurrent    = 8
+	passphraseSize = 32
+	maxTokenSize   = 4096
+	maxConcurrent  = 8
+	maxPerNode     = 2
+	// Two of the eight backend calls must always be available to recovery
+	// when only enrollment is busy. Recovery can use all eight when idle.
+	maxSeals         = maxConcurrent - 2
 	operationTimeout = 8 * time.Second
 	// The fourth byte versions both the envelope and the AAD encoding.
 	envelopeMagic = "TKM\x01"
@@ -35,7 +40,7 @@ type Service struct {
 	keys      map[string]cipher.AEAD
 	active    string
 	authorize func(context.Context, string) bool
-	slots     chan struct{}
+	calls     admission
 }
 
 func New(backend Backend, keyringPath string, authorize func(context.Context, string) bool) (*Service, error) {
@@ -46,7 +51,50 @@ func New(backend Backend, keyringPath string, authorize func(context.Context, st
 	if err != nil {
 		return nil, err
 	}
-	return &Service{backend: backend, active: active, keys: keys, authorize: authorize, slots: make(chan struct{}, maxConcurrent)}, nil
+	return &Service{backend: backend, active: active, keys: keys, authorize: authorize, calls: admission{byNode: make(map[string]int)}}, nil
+}
+
+type operation uint8
+
+const (
+	sealCall operation = iota
+	unsealCall
+)
+
+// Admission is per replica. Check all budgets together so a rejected call
+// never occupies capacity. Only nodes with active calls remain in the map.
+type admission struct {
+	mu     sync.Mutex
+	total  int
+	seals  int
+	byNode map[string]int
+}
+
+func (a *admission) acquire(node string, op operation) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.total >= maxConcurrent || a.byNode[node] >= maxPerNode || (op == sealCall && a.seals >= maxSeals) {
+		return false
+	}
+	a.total++
+	a.byNode[node]++
+	if op == sealCall {
+		a.seals++
+	}
+	return true
+}
+
+func (a *admission) release(node string, op operation) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.total--
+	if op == sealCall {
+		a.seals--
+	}
+	a.byNode[node]--
+	if a.byNode[node] == 0 {
+		delete(a.byNode, node)
+	}
 }
 
 // canonicalUUID accepts the textual UUID supplied by Talos firmware and binds
@@ -71,7 +119,7 @@ func canonicalUUID(s string) (string, bool) {
 	return strings.ToLower(s), true
 }
 
-func (s *Service) begin(ctx context.Context, req *api.Request) (context.Context, string, func(), error) {
+func (s *Service) begin(ctx context.Context, req *api.Request, op operation) (context.Context, string, func(), error) {
 	node, ok := canonicalUUID(req.GetNodeUuid())
 	if !ok {
 		return nil, "", nil, status.Error(codes.InvalidArgument, "invalid node UUID")
@@ -82,13 +130,11 @@ func (s *Service) begin(ctx context.Context, req *api.Request) (context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, "", nil, status.FromContextError(err).Err()
 	}
-	select {
-	case s.slots <- struct{}{}:
-	default:
+	if !s.calls.acquire(node, op) {
 		return nil, "", nil, status.Error(codes.ResourceExhausted, "KMS is busy")
 	}
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
-	done := func() { cancel(); <-s.slots }
+	done := func() { cancel(); s.calls.release(node, op) }
 	return ctx, node, done, nil
 }
 
@@ -112,7 +158,7 @@ func (s *Service) Seal(ctx context.Context, req *api.Request) (*api.Response, er
 	if len(req.GetData()) != passphraseSize {
 		return nil, status.Error(codes.InvalidArgument, "expected a 32-byte passphrase")
 	}
-	ctx, node, done, err := s.begin(ctx, req)
+	ctx, node, done, err := s.begin(ctx, req, sealCall)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +182,7 @@ func (s *Service) Unseal(ctx context.Context, req *api.Request) (*api.Response, 
 	if len(token) > maxTokenSize {
 		return nil, status.Error(codes.InvalidArgument, "token exceeds format bounds")
 	}
-	ctx, node, done, err := s.begin(ctx, req)
+	ctx, node, done, err := s.begin(ctx, req, unsealCall)
 	if err != nil {
 		return nil, err
 	}

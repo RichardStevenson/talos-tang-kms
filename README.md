@@ -8,6 +8,8 @@ Talos generates a 32-byte passphrase and calls the official Sidero `Seal` API. T
 
 On `Unseal`, the service checks the calling node, authenticates the outer envelope, and only then contacts Tang. The inner binding uses an internal loopback relay. Every replica forwards only the expected Tang protocol routes to the configured upstream, rejects redirects, verifies HTTPS certificates when using HTTPS, and enforces time and size limits. The signing-key SHA-256 thumbprint is required for enrollment, including over HTTPS. A disk-header copy and network access to bare Tang alone cannot recover a passphrase from this format.
 
+Each replica admits up to eight in-flight operations, including at most six seals and at most two operations per enrolled node. Unseals can use all eight slots when enrollment is idle. Requests above a limit return gRPC `ResourceExhausted`.
+
 The service holds plaintext during an authorized RPC. Protect the running KMS, its Kubernetes namespace, and the wrapping key as sensitive infrastructure. Use separate keyrings for different clusters or tenants. Deploy the KMS and Tang on infrastructure that can come up independently of the disks they unlock.
 
 ## Deploy
@@ -42,14 +44,23 @@ Select an unused slot and keep an independent recovery slot during enrollment. C
 ## Recovery, migration, and rotation
 
 - **Back up two key sets.** Preserve the KMS keyring and Tang exchange keys separately, along with their backups' access controls. Restore both in a disaster-recovery exercise. A copied header, a copied wrapping key and access to the original Tang authority together are sufficient for recovery outside the proxy.
-- **Rotate wrapping keys in two rollouts.** Add a new key ID to every replica while retaining the old active ID, then switch the active ID on every replica. Use fresh random key material per ID. Keep retiring keys until dependent disks and recoverable backups have migrated. The random-nonce GCM construction requires fewer than 2³² seals per key across all replicas. Roll deployments after changing policy, credentials or keys; these files are loaded at startup.
 - **Rotate Tang exchange keys with overlap.** Maintain recovery access to the old exchange key while enrolling new slots. A signing pin authenticates new advertisements. Changing it does not rewrite stored disk tokens. Before retiring the old key, test an independent boot using the new slot, with the old recovery path unavailable in an isolated rehearsal.
 - **Existing disks.** This service uses a new versioned token format. Keep the legacy service and a working recovery slot while enrolling an additional slot backed by this service. Cold-boot and verify the new slot before retiring the old one. A replacement VM or motherboard may present a different UUID, which also requires planning for an alternate recovery slot. Never delete the only verified slot.
 - **Size budget.** Each output token is capped at 4096 bytes before Talos encodes it. Actual LUKS metadata space is shared with other slots and tokens. Test your real partition layout, Tang advertisements and key count.
 
+### Migrate disks to a new wrapping key
+
+Changing `active` selects the key for future `Seal` calls. Existing LUKS tokens still depend on the key that sealed them. Talos keeps a working slot on unlock. Migrate each volume by enrolling a **second KMS slot**. [Talos slot synchronization](https://github.com/siderolabs/talos/blob/534ff5168f85300934198f5ae982f297c2c8047c/internal/pkg/encryption/encryption.go#L213-L255)
+
+1. **Prepare recovery.** Inventory affected volumes, offline nodes, snapshots, and backups. Verify an independent recovery slot and take protected backups of the keyring and LUKS headers. Record the current slot numbers and a free slot for each volume.
+2. **Roll out overlapping keys.** Add a fresh random 32-byte key under a new ID on every replica, keeping the old ID active. Once all replicas have both keys, set the new ID active and roll every replica again. Changes to keyrings, policy and credentials take effect at process startup. Keep each key below 2³² seals across all replicas.
+3. **Enroll the spare slot.** For each volume, append an entry to its Talos `encryption.keys` list using the free slot number and the same KMS endpoint. For example, with old KMS slot 0 and free slot 1, append the `slot: 1` entry shown above. Retain **all** existing entries, including the recovery slot. Apply the config and let Talos unlock and synchronize the volume. Check its logs for successful addition of the expected slot and verify that the slot and its KMS token exist in the header. Record the volume and new slot number.
+4. **Prove recovery with only the new key.** Use a dedicated KMS instance started with a keyring containing **only the new key**, the same Tang backend, and the appropriate TLS identity and node policy. In an isolated recovery environment, cold-boot a post-enrollment copy of the volume using its enrolled node UUID and route its KMS traffic exclusively to that instance. Confirm that the Talos `opened encrypted device` log for the volume reports the **new slot number**. A boot via another slot leaves the migration unverified. Keep both keys on production replicas throughout the rehearsal.
+5. **Retire after verification.** If the test fails, keep the old key, original slot and recovery path available, restore normal KMS routing and correct the enrollment before retrying. Once the replacement slot is proven, remove only the old KMS slot entry from that volume's configuration, retain the recovery entry, and verify the resulting slot layout. Refresh the header backup. Remove the old wrapping key from live replicas only after all dependent volumes have migrated. Older snapshots and header backups may still require it: retain a protected recovery copy for their lifetime, or verify replacement backups before destroying it.
+
 ## Develop and release
 
-The file-backed LUKS2 integration test requires Docker, Go, OpenSSL, and cryptsetup. It persists a token, restarts the KMS, and recovers a working passphrase through a new gRPC connection.
+The file-backed LUKS2 integration test requires Docker, Go, OpenSSL, and cryptsetup. It enrolls a second slot during key overlap, restarts the KMS with only the new wrapping key, and verifies that the new slot unlocks and the old token is refused.
 
 A Linux build requires the Go version specified by the workflow. The running service needs the packaged `clevis-encrypt-tang` and `clevis-decrypt-tang` commands. The runtime image includes their dependencies and trust store. Reserve loopback port 18465 per pod or process network namespace. Run one KMS process per namespace.
 

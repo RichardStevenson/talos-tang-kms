@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,33 +187,111 @@ func TestBoundsAndBackendFailures(t *testing.T) {
 	}
 }
 
-func TestAdmissionAndCancellation(t *testing.T) {
+// Keep admitted calls in the fake Tang backend until cancellation. Waiting
+// for each start removes any dependence on goroutine scheduling order.
+func TestAdmissionReservesRecoveryCapacity(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	started := make(chan struct{}, maxConcurrent)
-	b := testBackend{seal: func(c context.Context, _ []byte) ([]byte, error) {
+	finished := make(chan error, maxConcurrent)
+	block := func(c context.Context, _ []byte) ([]byte, error) {
 		started <- struct{}{}
 		<-c.Done()
 		return nil, c.Err()
-	}}
-	s := service(t, ringA, b, allow)
-	errs := make(chan error, maxConcurrent)
-	r := &api.Request{NodeUuid: nodeA, Data: make([]byte, 32)}
-	defer cancel()
-	for range maxConcurrent {
-		go func() { _, err := s.Seal(ctx, r); errs <- err }()
 	}
-	for range maxConcurrent {
+	completeRecovery := make(chan struct{}, 1)
+	unseal := func(c context.Context, data []byte) ([]byte, error) {
 		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("admitted caller did not run")
+		case <-completeRecovery:
+			return data, nil
+		default:
+			return block(c, data)
 		}
 	}
-	_, err := s.Seal(ctx, r)
-	requireCode(t, err, codes.ResourceExhausted)
+	s := service(t, ringA, testBackend{block, unseal}, allow)
+	issuer := service(t, ringA, testBackend{identity, identity}, allow)
+	request := func(node string, op operation) *api.Request {
+		r := &api.Request{NodeUuid: node, Data: make([]byte, passphraseSize)}
+		if op == unsealCall {
+			token, err := issuer.Seal(ctx, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Data = token.Data
+		}
+		return r
+	}
+	call := func(c context.Context, r *api.Request, op operation) error {
+		if op == sealCall {
+			_, err := s.Seal(c, r)
+			return err
+		}
+		_, err := s.Unseal(c, r)
+		return err
+	}
+	start := func(node string, op operation) {
+		t.Helper()
+		r := request(node, op)
+		go func() { finished <- call(ctx, r, op) }()
+		select {
+		case <-started:
+		case err := <-finished:
+			t.Fatalf("expected backend admission: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("backend did not start")
+		}
+	}
+	reject := func(node string, op operation) {
+		t.Helper()
+		c, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		requireCode(t, call(c, request(node, op), op), codes.ResourceExhausted)
+	}
+	for range maxPerNode {
+		start(nodeA, sealCall)
+	}
+	// Both methods and alternate casing share one node's allowance.
+	reject(strings.ToUpper(nodeA), sealCall)
+	reject(nodeA, unsealCall)
+	for i := maxPerNode; i < maxSeals; i++ {
+		start(fmt.Sprintf("10000000-0000-0000-0000-%012x", i), sealCall)
+	}
+	reject(nodeB, sealCall)
+	completeRecovery <- struct{}{}
+	plain, err := s.Unseal(ctx, request(nodeB, unsealCall))
+	if err != nil || !bytes.Equal(plain.GetData(), make([]byte, passphraseSize)) {
+		t.Fatalf("recovery during full Seal load: %v", err)
+	}
+	for i := maxSeals; i < maxConcurrent; i++ {
+		start(fmt.Sprintf("20000000-0000-0000-0000-%012x", i), unsealCall)
+	}
+	reject(nodeB, unsealCall)
 	cancel()
 	for range maxConcurrent {
-		requireCode(t, <-errs, codes.Canceled)
+		requireCode(t, <-finished, codes.Canceled)
+	}
+	// All cancelled requests finished. Previously saturated nodes can enter again.
+	s.backend = testBackend{identity, identity}
+	if _, err := s.Seal(context.Background(), &api.Request{NodeUuid: nodeA, Data: make([]byte, passphraseSize)}); err != nil {
+		t.Fatal(err)
+	}
+	if s.calls.total != 0 || s.calls.seals != 0 || len(s.calls.byNode) != 0 {
+		t.Fatal("admission state leaked after completion")
+	}
+}
+
+func TestRecoveryCanUseAllCapacity(t *testing.T) {
+	a := admission{byNode: make(map[string]int)}
+	for i := range maxConcurrent {
+		if !a.acquire(fmt.Sprint(i), unsealCall) {
+			t.Fatalf("unused recovery capacity at %d", i)
+		}
+	}
+	if a.acquire("extra", unsealCall) {
+		t.Fatal("exceeded shared backend limit")
+	}
+	for i := range maxConcurrent {
+		a.release(fmt.Sprint(i), unsealCall)
 	}
 }
 

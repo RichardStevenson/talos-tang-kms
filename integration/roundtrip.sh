@@ -44,7 +44,12 @@ for role in server client; do
     -extfile "$tmp/$role.ext" -out "$tmp/$role/$role.crt" 2>/dev/null
   cp "$tmp/ca.crt" "$tmp/$role/"
 done
-printf '{"active":"one","keys":{"one":"%s"}}\n' "$(openssl rand -base64 32)" > "$tmp/server/keyring.json"
+one=$(openssl rand -base64 32)
+two=$(openssl rand -base64 32)
+printf '{"active":"one","keys":{"one":"%s"}}\n' "$one" > "$tmp/server/keyring.json"
+printf '{"active":"two","keys":{"one":"%s","two":"%s"}}\n' "$one" "$two" > "$tmp/overlap.json"
+printf '{"active":"two","keys":{"two":"%s"}}\n' "$two" > "$tmp/retired.json"
+unset one two
 printf '{"nodes":{"%s":[]}}\n' "$node" > "$tmp/server/nodes.json"
 chmod 755 "$tmp/server"
 chmod 444 "$tmp/server"/*
@@ -56,8 +61,22 @@ docker run -d --name "$name-kms" --network "$name" -p 127.0.0.1::4050 \
   --nodes=/conf/nodes.json --keyring=/conf/keyring.json --tang-url=http://tang:7500 --tang-thumbprint="$thumbprint" >/dev/null
 address=$(docker port "$name-kms" 4050/tcp)
 go build -o "$tmp/smoke" ./integration/smoke
-"$tmp/smoke" enroll "$address" "$tmp/client" "$node" "$tmp/volume.luks2"
-docker restart "$name-kms" >/dev/null
-# Rediscover the port after restarting a container with a dynamic host port.
-address=$(docker port "$name-kms" 4050/tcp)
-"$tmp/smoke" recover "$address" "$tmp/client" "$node" "$tmp/volume.luks2"
+smoke() {
+  "$tmp/smoke" "$1" "$address" "$tmp/client" "$node" "$tmp/volume.luks2"
+}
+restart_with_ring() {
+  install -m 0444 "$1" "$tmp/server/keyring.next"
+  mv -f "$tmp/server/keyring.next" "$tmp/server/keyring.json"
+  docker restart "$name-kms" >/dev/null
+  address=$(docker port "$name-kms" 4050/tcp)
+}
+
+smoke enroll
+restart_with_ring "$tmp/overlap.json"
+smoke verify-old
+smoke add-slot
+smoke verify-new
+restart_with_ring "$tmp/retired.json"
+smoke verify-new
+smoke expect-old-denied
+echo "Verified LUKS2 slot migration with only the new wrapping key available"
