@@ -67,4 +67,4 @@ docker build --target extension -t local/talos-tang-extension:test .
 bash tests/talos-boot/run.sh local/talos-tang-extension:test
 ```
 
-The integration fixture exercises real Tang, stock Clevis and a file-backed LUKS2 volume. The boot test uses a disposable amd64 QEMU VM and needs a Linux host with Docker, QEMU, cryptsetup and privileged loop-device access. Tag releases publish a multi-architecture extension after both test jobs pass.
+The integration fixture exercises real Tang, stock Clevis and a file-backed LUKS2 volume. The boot test uses a disposable amd64 QEMU VM and needs a Linux host with Docker, QEMU, cryptsetup and privileged loop-device access. Pushing a version tag, or merging a release commit to main with the exact subject `Release vX.Y.Z`, publishes the multi-architecture extension after both test jobs pass. The GitHub release records its image digest and tags the tested commit.

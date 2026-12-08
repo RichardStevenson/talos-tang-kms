@@ -8,7 +8,7 @@ version=${TALOS_VERSION:-v1.14.7}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 fixture="talos-coldboot-$$-$RANDOM"
-vm_pid= http_pid= loop= container=
+vm_pid= http_pid= loop= registry_image=
 cleanup() {
   result=$?
   if ((result)); then
@@ -19,8 +19,8 @@ cleanup() {
   if [[ -n "$vm_pid" ]]; then kill "$vm_pid" 2>/dev/null || true; wait "$vm_pid" 2>/dev/null || true; fi
   if [[ -n "$http_pid" ]]; then kill "$http_pid" 2>/dev/null || true; wait "$http_pid" 2>/dev/null || true; fi
   if [[ -n "$loop" ]]; then sudo losetup -d "$loop" || true; fi
-  if [[ -n "$container" ]]; then docker rm "$container" >/dev/null || true; fi
-  docker rm -f "$fixture" >/dev/null 2>&1 || true
+  docker rm -f "$fixture" "$fixture-registry" >/dev/null 2>&1 || true
+  if [[ -n "$registry_image" ]]; then docker image rm "$registry_image" >/dev/null || true; fi
   docker image rm "$fixture" >/dev/null 2>&1 || true
   sudo rm -rf -- "$work"
 }
@@ -55,12 +55,15 @@ encryption:
       kms:
         endpoint: grpc://127.0.0.1:405
 YAML
-# tarballPath consumes a container's exported root filesystem, not "docker save" output.
-container=$(docker create "$image" /unused)
-docker export -o "$work/extension.tar" "$container"
-docker rm "$container" >/dev/null
-container=
-docker run -i --rm --privileged -v /dev:/dev -v "$work/out:/out" -v "$work/extension.tar:/extension.tar:ro" \
+# Have imager pull the unchanged candidate image exactly as it would at deployment.
+# A container export would inject Docker-specific files into the extension root.
+docker run -d --name "$fixture-registry" -p 127.0.0.1::5000 registry:2.8.3 >/dev/null
+registry=$(docker port "$fixture-registry" 5000/tcp)
+curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://$registry/v2/" >/dev/null
+registry_image="$registry/talos-tang-kms:candidate"
+docker tag "$image" "$registry_image"
+docker push "$registry_image"
+docker run -i --rm --privileged --network host -v /dev:/dev -v "$work/out:/out" \
   "ghcr.io/siderolabs/imager:$version" - <<YAML
 baseProfileName: metal
 arch: amd64
@@ -73,7 +76,8 @@ customization:
     - talos-tang-kms.thumbprint=$pin
 input:
   systemExtensions:
-    - tarballPath: /extension.tar
+    - imageRef: $registry_image
+      forceInsecure: true
 output:
   kind: image
   outFormat: raw
