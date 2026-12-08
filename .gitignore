@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/site-values.yaml
+/keyring.json
+/nodes.json
+*.key
+*.pem
