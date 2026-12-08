@@ -1,82 +1,83 @@
 #!/usr/bin/env bash
-# Requires a locally built KMS image, Docker, Go, cryptsetup and OpenSSL.
+# Usage: integration/roundtrip.sh <locally built --target runtime image>
 set -euo pipefail
-
-command -v cryptsetup >/dev/null || { echo "cryptsetup is required" >&2; exit 1; }
-image=${1:?supply the locally built KMS image}
+image=${1:?supply a locally built runtime image}
 tmp=$(mktemp -d)
 name="kms-test-${RANDOM}-$$"
-node="d6660513-e005-4c98-a313-927b99ecf290"
+fixture="$name-fixture"
+primary="$name-primary"
+alternate="$name-alternate"
+adapter="$name-adapter"
 cleanup() {
   local rc=$?
   if (( rc != 0 )); then
-    docker logs "$name-kms" >&2 || true
-    docker logs "$name-tang" >&2 || true
+    docker logs "$adapter" >&2 || true
+    docker logs "$primary" >&2 || true
+    docker logs "$alternate" >&2 || true
   fi
-  docker rm -f "$name-kms" "$name-tang" >/dev/null 2>&1 || true
+  docker rm -f "$adapter" "$primary" "$alternate" >/dev/null 2>&1 || true
   docker network rm "$name" >/dev/null 2>&1 || true
-  docker image rm "$name-tang" >/dev/null 2>&1 || true
+  docker image rm "$fixture" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
 
-docker build -f integration/Dockerfile.tang -t "$name-tang" .
+CGO_ENABLED=0 GOOS=linux go build -o "$tmp/smoke" ./integration/smoke
+docker build -f integration/Dockerfile.tang -t "$fixture" .
 docker network create "$name" >/dev/null
-docker run -d --name "$name-tang" --network "$name" --network-alias tang "$name-tang" >/dev/null
-# Read the fixture's public thumbprint directly from its local key store, independently of the HTTP advertisement.
-for _ in {1..30}; do
-  if thumbprint=$(docker exec "$name-tang" jose jwk thp -a S256 -i /keys/signing.jwk 2>/dev/null); then break; fi
-  sleep 1
-done
-test -n "$thumbprint"
+docker run -d --name "$primary" --network "$name" --network-alias tang "$fixture" >/dev/null
+docker run -d --name "$alternate" --network "$name" "$fixture" >/dev/null
 
-# Only the service's own credentials and policy are mounted into its container.
-mkdir "$tmp/server" "$tmp/client"
-openssl req -x509 -newkey rsa:2048 -noenc -keyout "$tmp/ca.key" -out "$tmp/ca.crt" -days 1 -subj /CN=kms-test-ca 2>/dev/null
-for role in server client; do
-  openssl req -new -newkey rsa:2048 -noenc -keyout "$tmp/$role/$role.key" -out "$tmp/$role.csr" -subj "/CN=kms-test-$role" 2>/dev/null
-  if [[ "$role" == server ]]; then
-    printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$tmp/$role.ext"
-  else
-    printf '%s\n' "subjectAltName=URI:urn:uuid:$node" 'extendedKeyUsage=clientAuth' > "$tmp/$role.ext"
-  fi
-  openssl x509 -req -in "$tmp/$role.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -CAcreateserial -days 1 \
-    -extfile "$tmp/$role.ext" -out "$tmp/$role/$role.crt" 2>/dev/null
-  cp "$tmp/ca.crt" "$tmp/$role/"
-done
-one=$(openssl rand -base64 32)
-two=$(openssl rand -base64 32)
-printf '{"active":"one","keys":{"one":"%s"}}\n' "$one" > "$tmp/server/keyring.json"
-printf '{"active":"two","keys":{"one":"%s","two":"%s"}}\n' "$one" "$two" > "$tmp/overlap.json"
-printf '{"active":"two","keys":{"two":"%s"}}\n' "$two" > "$tmp/retired.json"
-unset one two
-printf '{"nodes":{"%s":[]}}\n' "$node" > "$tmp/server/nodes.json"
-chmod 755 "$tmp/server"
-chmod 444 "$tmp/server"/*
+# Get each pin out of band from the respective server's local key store.
+thumbprint() {
+  local pin
+  for _ in {1..30}; do
+    if pin=$(docker exec "$1" jose jwk thp -a S256 -i /keys/signing.jwk 2>/dev/null); then
+      [[ -n "$pin" ]] && printf '%s\n' "$pin" && return
+    fi
+    sleep 1
+  done
+  return 1
+}
+pin=$(thumbprint "$primary")
+wrong_pin=$(thumbprint "$alternate")
+[[ "$pin" != "$wrong_pin" ]]
 
-docker run -d --name "$name-kms" --network "$name" -p 127.0.0.1::4050 \
-  --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m --cap-drop ALL --security-opt no-new-privileges \
-  -v "$tmp/server:/conf:ro" "$image" --listen=:4050 \
-  --tls-cert=/conf/server.crt --tls-key=/conf/server.key --client-ca=/conf/ca.crt \
-  --nodes=/conf/nodes.json --keyring=/conf/keyring.json --tang-url=http://tang:7500 --tang-thumbprint="$thumbprint" >/dev/null
-address=$(docker port "$name-kms" 4050/tcp)
-go build -o "$tmp/smoke" ./integration/smoke
+start_adapter() {
+  docker run -d --name "$adapter" --network "$name" --network-alias node \
+    --read-only --shm-size=16m --cap-drop ALL \
+    --sysctl net.ipv4.ip_unprivileged_port_start=0 --security-opt no-new-privileges \
+    "$image" --tang-url=http://tang:7500 "--tang-thumbprint=$1" >/dev/null
+}
 smoke() {
-  "$tmp/smoke" "$1" "$address" "$tmp/client" "$node" "$tmp/volume.luks2"
-}
-restart_with_ring() {
-  install -m 0444 "$1" "$tmp/server/keyring.next"
-  mv -f "$tmp/server/keyring.next" "$tmp/server/keyring.json"
-  docker restart "$name-kms" >/dev/null
-  address=$(docker port "$name-kms" 4050/tcp)
+  local network=$1
+  shift
+  docker run --rm --network "$network" --user 0:0 \
+    --volume "$tmp:/fixture" --entrypoint /fixture/smoke "$fixture" "$@"
 }
 
-smoke enroll
-restart_with_ring "$tmp/overlap.json"
-smoke verify-old
-smoke add-slot
-smoke verify-new
-restart_with_ring "$tmp/retired.json"
-smoke verify-new
-smoke expect-old-denied
-echo "Verified LUKS2 slot migration with only the new wrapping key available"
+start_adapter "$pin"
+smoke "container:$adapter" enroll
+docker restart "$adapter" >/dev/null
+smoke "container:$adapter" verify
+# A sibling on the same network can resolve the node but cannot dial its local KMS.
+docker run --rm --network "$name" --entrypoint /bin/sh "$fixture" -ec \
+  'getent ahostsv4 node >/dev/null; if socat -u /dev/null TCP:node:405,connect-timeout=2 2>/dev/null; then exit 1; fi'
+docker rm -f "$adapter" >/dev/null
+
+# Stock Clevis recovers directly in a different namespace with the adapter gone.
+smoke "$name" stock
+start_adapter "$wrong_pin"
+smoke "container:$adapter" reject-seal
+docker rm -f "$adapter" >/dev/null
+
+start_adapter "$pin"
+docker network disconnect "$name" "$primary"
+smoke "container:$adapter" unavailable
+docker network disconnect "$name" "$alternate"
+docker network connect --alias tang "$name" "$alternate"
+smoke "container:$adapter" unavailable
+docker network disconnect "$name" "$alternate"
+docker network connect --alias tang "$name" "$primary"
+smoke "container:$adapter" verify
+echo 'Verified persisted LUKS2 unlock, stock Clevis recovery, loopback isolation, signing pin and Tang availability'

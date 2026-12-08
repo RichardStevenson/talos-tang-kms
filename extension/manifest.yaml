@@ -1,0 +1,9 @@
+version: v1alpha1
+metadata:
+  name: talos-tang-kms
+  version: "@VERSION@"
+  author: Richard Stevenson
+  description: Node-local Talos disk unlock using Clevis and Tang.
+  compatibility:
+    talos:
+      version: ">= v1.14.0"

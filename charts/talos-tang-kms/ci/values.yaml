@@ -1,9 +1,0 @@
-# Example addresses for render tests only. Replace before deployment.
-tang:
-  url: https://tang.example.invalid:8443
-  thumbprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-networkPolicy:
-  clientCIDRs: ["192.0.2.8/32", "192.0.2.9/32"]
-  tangCIDRs: ["198.51.100.7/32"]
-  dns:
-    enabled: true

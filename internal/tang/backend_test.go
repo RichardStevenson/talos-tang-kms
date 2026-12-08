@@ -8,11 +8,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+const testURL = "https://nbde.internal.example:7443/tang"
 
 var testPin = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 
@@ -48,65 +52,72 @@ func testBinding(t *testing.T, target, pin string, extra map[string]string) []by
 }
 
 func TestBindingPolicy(t *testing.T) {
-	if !validBinding(testBinding(t, relayURL, "tang", nil)) {
+	if !validBinding(testBinding(t, testURL, "tang", nil), testURL) {
 		t.Fatal("expected Tang envelope")
 	}
-	for _, b := range [][]byte{testBinding(t, "https://other.example", "tang", nil), testBinding(t, relayURL, "other", nil),
-		testBinding(t, relayURL, "tang", map[string]string{"cacert": "unexpected"}), []byte("{}"), make([]byte, maxBinding+1)} {
-		if validBinding(b) {
+	for _, b := range [][]byte{testBinding(t, "https://other.example", "tang", nil), testBinding(t, testURL, "other", nil),
+		testBinding(t, testURL, "tang", map[string]string{"cacert": "unexpected"}), []byte("{}"), make([]byte, maxBinding+1)} {
+		if validBinding(b, testURL) {
 			t.Error("accepted unsupported metadata")
 		}
 	}
 }
 
-func TestRelayRoutesAndBounds(t *testing.T) {
-	var nextStatus int = http.StatusOK
-	payload := "ok"
-	var calls int
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if !strings.HasPrefix(r.URL.Path, "/prefix/") || r.Header.Get("Authorization") != "" {
-			t.Error("unexpected upstream request")
+func TestAdvertisementRefusesRedirectAndOversizedBody(t *testing.T) {
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusOK} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/prefix/adv/"+testPin || r.Method != http.MethodGet {
+				t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+			}
+			if code == http.StatusTemporaryRedirect {
+				http.Redirect(w, r, "/other", code)
+				return
+			}
+			w.Write([]byte(`{"x":"` + strings.Repeat("a", maxAdvertisement) + `"}`))
+		}))
+		b := Backend{endpoint: up.URL + "/prefix", thumbprint: testPin, client: newClient()}
+		_, err := b.Seal(context.Background(), []byte("test"))
+		if err == nil || (code == http.StatusTemporaryRedirect && !strings.Contains(err.Error(), "307")) ||
+			(code == http.StatusOK && !strings.Contains(err.Error(), "invalid Tang advertisement")) {
+			t.Errorf("unexpected error for HTTP %d: %v", code, err)
 		}
-		w.WriteHeader(nextStatus)
-		w.Write([]byte(payload))
+		b.Close()
+		up.Close()
+	}
+}
+
+func TestRecoveryCurlPolicy(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".curlrc"), curlPolicy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, "/unexpected", http.StatusTemporaryRedirect)
+		case "/large":
+			w.(http.Flusher).Flush() // Enforce the cap on responses with no Content-Length too.
+			w.Write(bytes.Repeat([]byte{'x'}, (64<<10)+1))
+		case "/ok":
+			w.Write([]byte("ok"))
+		default:
+			t.Error("curl followed an unexpected redirect")
+			http.NotFound(w, r)
+		}
 	}))
 	defer up.Close()
-	u, _ := url.Parse(up.URL + "/prefix")
-	client := up.Client()
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	p := relay{upstream: u, thumbprint: testPin, client: client, slots: make(chan struct{}, 1)}
-	request := func(method, path, body string) int {
-		r := httptest.NewRequest(method, path, strings.NewReader(body))
-		r.Host = relayAddr
-		r.Header.Set("Authorization", "ignored")
-		w := httptest.NewRecorder()
-		p.ServeHTTP(w, r)
-		return w.Code
-	}
-	for _, test := range []struct {
-		method, path, body string
-		code               int
-	}{
-		{"GET", "/adv/" + testPin, "", 200}, {"POST", "/rec/" + testPin, "{}", 200},
-		{"POST", "/rec/" + testPin, strings.Repeat("a", 8193), 400}, {"GET", "/version", "", 404},
-		{"GET", "/adv/" + testPin + "?query", "", 400}, {"GET", "/rec/" + testPin, "", 404},
-		{"GET", "/adv/untrusted", "", 404}, {"POST", "/rec/" + testPin + "/extra", "{}", 404},
-	} {
-		if got := request(test.method, test.path, test.body); got != test.code {
-			t.Errorf("%s %s = %d, want %d", test.method, test.path, got, test.code)
+	for _, path := range []string{"/ok", "/redirect", "/large"} {
+		cmd := exec.Command("curl", "-sfg", "-X", "POST", "-H", "Content-Type: application/jwk+json", "--data-binary", "@-", up.URL+path)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "CURL_HOME=" + home}
+		cmd.Stdin = strings.NewReader("{}")
+		output, err := cmd.Output()
+		if path == "/ok" {
+			if err != nil || string(output) != "ok" {
+				t.Fatalf("valid recovery request: %s: %v", output, err)
+			}
+		} else if err == nil || len(output) > 64<<10 {
+			t.Errorf("curl did not reject %s within the response size bound", path)
 		}
-	}
-	if calls != 2 {
-		t.Errorf("expected exactly two authorized upstream requests, got %d", calls)
-	}
-	payload = strings.Repeat("a", 65<<10)
-	if got := request("GET", "/adv/"+testPin, ""); got != 502 {
-		t.Errorf("large response: %d", got)
-	}
-	nextStatus = 302
-	if got := request("GET", "/adv/"+testPin, ""); got != 502 {
-		t.Errorf("redirect response: %d", got)
 	}
 }
 

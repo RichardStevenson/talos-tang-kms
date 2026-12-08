@@ -2,20 +2,20 @@
 // and José packages on Linux. It requires /usr/bin/clevis-{encrypt,decrypt}-tang,
 // their packaged helpers, and a writable /tmp for shell here-documents.
 //
-// Only the internal loopback URL is recorded in a binding. Every replica reserves
-// the same port in its own network namespace, so tokens survive failover. The Go
-// relay connects to the configured upstream with the system CA roots (including
-// SSL_CERT_FILE when set). Children receive no proxy, credential or TLS environment.
-// The caller authenticates the entire stored binding before passing it to Unseal.
+// Bindings carry the actual configured Tang URL and can also be opened by
+// standard Clevis. The disk token is untrusted at boot. We check its pin,
+// destination and permitted JOSE metadata before handing it to the Tang pin.
 package tang
 
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,19 +28,22 @@ import (
 )
 
 const (
-	relayAddr    = "127.0.0.1:18465"
-	relayURL     = "http://" + relayAddr
-	maxBinding   = 8192
-	maxPlaintext = 2048
-	maxDuration  = 8 * time.Second
-	encryptPin   = "/usr/bin/clevis-encrypt-tang"
-	decryptPin   = "/usr/bin/clevis-decrypt-tang"
+	curlHome         = "/usr/local/share/talos-tang-kms/curl"
+	maxAdvertisement = 64 << 10
+	maxBinding       = 8192
+	maxPlaintext     = 2048
+	maxDuration      = 8 * time.Second
+	encryptPin       = "/usr/bin/clevis-encrypt-tang"
+	decryptPin       = "/usr/bin/clevis-decrypt-tang"
 )
 
+//go:embed curlrc
+var curlPolicy []byte
+
 type Backend struct {
-	server    *http.Server
-	transport *http.Transport
-	config    string
+	endpoint   string
+	thumbprint string
+	client     *http.Client
 }
 
 func New(endpoint, thumbprint string) (*Backend, error) {
@@ -57,34 +60,30 @@ func New(endpoint, thumbprint string) (*Backend, error) {
 			return nil, fmt.Errorf("required executable unavailable: %s", path)
 		}
 	}
-
-	l, err := net.Listen("tcp4", relayAddr)
-	if err != nil {
-		return nil, fmt.Errorf("listen for local Tang helper: %w", err)
+	// curl silently ignores a missing default configuration. Fail at startup
+	// if the package omitted the policy used by Clevis for the recovery POST.
+	policy, err := os.ReadFile(curlHome + "/.curlrc")
+	if err != nil || !bytes.Equal(policy, curlPolicy) {
+		return nil, errors.New("packaged Tang curl policy unavailable or invalid")
 	}
+	return &Backend{endpoint: upstream.String(), thumbprint: thumbprint, client: newClient()}, nil
+}
+
+func newClient() *http.Client {
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 5 * time.Second,
 		IdleConnTimeout: 30 * time.Second, MaxIdleConnsPerHost: 8, MaxConnsPerHost: 16,
 		MaxResponseHeaderBytes: 16 << 10, DisableCompression: true,
 	}
-	client := &http.Client{Transport: transport, Timeout: maxDuration,
+	return &http.Client{Transport: transport, Timeout: maxDuration,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	cfg, _ := json.Marshal(map[string]string{"url": relayURL, "thp": thumbprint})
-	b := &Backend{transport: transport, config: string(cfg), server: &http.Server{
-		Handler:           &relay{upstream: upstream, thumbprint: thumbprint, client: client, slots: make(chan struct{}, 16)},
-		ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 4 * time.Second,
-		WriteTimeout: 9 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
-	}}
-	go b.server.Serve(l)
-	return b, nil
 }
 
 func (b *Backend) Close() error {
-	err := b.server.Close()
-	b.transport.CloseIdleConnections()
-	return err
+	b.client.CloseIdleConnections()
+	return nil
 }
 
 func parseEndpoint(raw string) (*url.URL, error) {
@@ -114,20 +113,46 @@ func (b *Backend) Seal(ctx context.Context, data []byte) ([]byte, error) {
 	if len(data) == 0 || len(data) > maxPlaintext {
 		return nil, errors.New("invalid Tang plaintext size")
 	}
-	// Do not pass -y: Clevis must verify the signing-key thumbprint.
-	out, err := runPin(ctx, encryptPin, []string{b.config}, data, maxBinding)
+	// Fetch a *fresh* advertisement and keep it in the standard protected
+	// header for recovery across Tang key rotation. Clevis verifies its
+	// signatures and the configured signing thumbprint (no "-y").
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.endpoint+"/adv/"+b.thumbprint, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Tang advertisement returned HTTP %d", resp.StatusCode)
+	}
+	adv, err := io.ReadAll(io.LimitReader(resp.Body, maxAdvertisement+1))
+	if err != nil || len(adv) > maxAdvertisement || !json.Valid(adv) || !objectField(bytes.TrimSpace(adv)) {
+		return nil, errors.New("invalid Tang advertisement")
+	}
+	config, err := json.Marshal(struct {
+		URL           string          `json:"url"`
+		Thumbprint    string          `json:"thp"`
+		Advertisement json.RawMessage `json:"adv"`
+	}{b.endpoint, b.thumbprint, adv})
+	if err != nil {
+		return nil, err
+	}
+	out, err := runPin(ctx, encryptPin, []string{string(config)}, data, maxBinding)
 	if err != nil {
 		return nil, err
 	}
 	out = bytes.TrimSpace(out)
-	if !validBinding(out) {
+	if !validBinding(out, b.endpoint) {
 		return nil, errors.New("unexpected Tang binding format")
 	}
 	return out, nil
 }
 
 func (b *Backend) Unseal(ctx context.Context, data []byte) ([]byte, error) {
-	if !validBinding(data) {
+	if !validBinding(data, b.endpoint) {
 		return nil, errors.New("unexpected Tang binding format")
 	}
 	return runPin(ctx, decryptPin, nil, data, maxPlaintext)
@@ -136,8 +161,8 @@ func (b *Backend) Unseal(ctx context.Context, data []byte) ([]byte, error) {
 // Constrain both the pin and the helper's outbound HTTP request. Only metadata
 // emitted by Seal is supported. In particular no caller-supplied TLS paths,
 // nested pins, compression algorithms, query components or alternative URL.
-func validBinding(binding []byte) bool {
-	if len(binding) == 0 || len(binding) > maxBinding {
+func validBinding(binding []byte, endpoint string) bool {
+	if len(binding) == 0 || len(binding) > maxBinding || bytes.IndexAny(binding, "\r\n") >= 0 {
 		return false
 	}
 	p := bytes.SplitN(binding, []byte("."), 6)
@@ -160,7 +185,7 @@ func validBinding(binding []byte) bool {
 	tang := policyFields(clevis["tang"], "url", "adv")
 	return stringField(header["alg"]) == "ECDH-ES" && stringField(header["enc"]) == "A256GCM" &&
 		validThumbprint(stringField(header["kid"])) && objectField(header["epk"]) &&
-		stringField(clevis["pin"]) == "tang" && stringField(tang["url"]) == relayURL && objectField(tang["adv"])
+		stringField(clevis["pin"]) == "tang" && stringField(tang["url"]) == endpoint && objectField(tang["adv"])
 }
 
 // The Go validator and the native JOSE parser must agree on security-relevant
@@ -227,7 +252,7 @@ func runPin(ctx context.Context, path string, args []string, in []byte, limit in
 		return err
 	}
 	cmd.WaitDelay = 500 * time.Millisecond
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "CURL_HOME=/nonexistent", "LC_ALL=C"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "CURL_HOME=" + curlHome, "LC_ALL=C"}
 	cmd.Stdin = bytes.NewReader(in)
 	out := limitedOutput{limit: limit}
 	cmd.Stdout = &out

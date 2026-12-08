@@ -1,7 +1,0 @@
-apiVersion: v2
-type: application
-name: talos-tang-kms
-description: TLS Talos disk-unlock KMS backed by a pinned Tang server
-version: 0.1.0
-appVersion: "0.1.0"
-kubeVersion: ">=1.25.0-0"

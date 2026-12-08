@@ -31,24 +31,31 @@ jobs:
           go vet ./...
           go test -race ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
-      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
-        with:
-          version: v3.20.2
-      - name: Validate Helm chart
+      - name: Test loopback KMS with Clevis, Tang and LUKS2
         run: |
-          helm lint charts/talos-tang-kms -f charts/talos-tang-kms/ci/values.yaml
-          helm template test charts/talos-tang-kms -f charts/talos-tang-kms/ci/values.yaml > /dev/null
-      - name: Recover a persisted LUKS2 key with real Tang across a KMS restart
+          docker build --pull --target runtime -t local/talos-tang-kms:test .
+          ./integration/roundtrip.sh local/talos-tang-kms:test
+
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cold-boot Talos with encrypted STATE
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cryptsetup-bin
-          docker build --pull -t local/talos-tang-kms:test .
-          ./integration/roundtrip.sh local/talos-tang-kms:test
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cryptsetup-bin
+          docker build --pull --target extension -t local/talos-tang-extension:test .
+          bash tests/talos-boot/run.sh local/talos-tang-extension:test
 
   publish:
     env:
       GH_TOKEN: ${{ github.token }}
-    needs: verify
+    needs: [verify, boot]
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -87,6 +94,8 @@ jobs:
         id: build
         with:
           context: .
+          target: extension
+          build-args: VERSION=${{ github.ref_name }}
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
@@ -95,3 +104,34 @@ jobs:
           push: true
       - name: Confirm public package visibility
         run: .github/scripts/check-package-visibility.sh
+
+  release:
+    needs: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish GitHub release with the verified extension digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "Node-local Talos system extension for Clevis/Tang network-bound disk encryption."
+            echo
+            echo "Extension for linux/amd64 and linux/arm64: \`$image:$RELEASE_TAG@$IMAGE_DIGEST\`"
+            echo
+            echo "The local adapter returns standard Clevis JWE tokens and binds to loopback. For v0.1 deployments, enroll a new LUKS slot and verify a cold boot before retiring the old KMS or keyring."
+            echo
+            echo "[Installation and migration guide](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/README.md)"
+          } > "$RUNNER_TEMP/notes.md"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
