@@ -59,8 +59,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify private package destination
-        run: .github/scripts/check-package-visibility.sh before
+      - name: Verify public package destination
+        run: .github/scripts/check-package-visibility.sh
       - name: Check release tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -93,5 +93,5 @@ jobs:
           provenance: mode=max
           sbom: true
           push: true
-      - name: Confirm private package visibility
-        run: .github/scripts/check-package-visibility.sh after
+      - name: Confirm public package visibility
+        run: .github/scripts/check-package-visibility.sh
