@@ -39,11 +39,16 @@ jobs:
   boot:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      matrix:
+        talos: [v1.13.13, v1.14.7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Cold-boot Talos with encrypted STATE
+        env:
+          TALOS_VERSION: ${{ matrix.talos }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cryptsetup-bin
@@ -143,6 +148,10 @@ jobs:
             echo "Extension for linux/amd64 and linux/arm64: \`$image:$RELEASE_TAG@$IMAGE_DIGEST\`"
             echo
             echo "The local adapter returns standard Clevis JWE tokens and binds to loopback. For v0.1 deployments, enroll a new LUKS slot and verify a cold boot before retiring the old KMS or keyring."
+            echo
+            echo "The curl policy is installed read-only with searchable parent directories. Each build checks access as the unprivileged service user. The boot tests cover Talos v1.13.13 and v1.14.7."
+            echo
+            echo "[Migrate existing nodes from plaintext to encrypted STATE and EPHEMERAL](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/migrating-plaintext-nodes.md)"
             echo
             echo "[Installation and migration guide](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/README.md)"
           } > "$RUNNER_TEMP/notes.md"

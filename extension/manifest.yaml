@@ -6,4 +6,4 @@ metadata:
   description: Node-local Talos disk unlock using Clevis and Tang.
   compatibility:
     talos:
-      version: ">= v1.14.0"
+      version: "= v1.13.13 || >= v1.14.0"

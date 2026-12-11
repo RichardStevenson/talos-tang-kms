@@ -13,13 +13,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates clevis curl jose util-linux \
     && rm -rf /var/lib/apt/lists/*
 COPY extension/assemble-runtime.sh /assemble-runtime.sh
+COPY internal/tang/curlrc /curlrc
 RUN /bin/sh /assemble-runtime.sh
 
 FROM scratch AS runtime
 COPY --from=packages /service-root/ /
 COPY --from=builder /out/talos-tang-kms /usr/local/bin/talos-tang-kms
-COPY --chmod=0444 internal/tang/curlrc /usr/local/share/talos-tang-kms/curl/.curlrc
 USER 65532:65532
+# Check the assembled policy with the same credentials used by the service.
+RUN ["/usr/bin/bash", "-ec", "policy=/usr/local/share/talos-tang-kms/curl/.curlrc; test ! -w \"$policy\" && cat \"$policy\" >/dev/null"]
 ENTRYPOINT ["/usr/local/bin/talos-tang-kms"]
 
 FROM builder AS metadata

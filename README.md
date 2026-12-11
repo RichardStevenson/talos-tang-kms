@@ -4,12 +4,13 @@ Use an existing Tang service for network-bound Talos disk encryption. This Talos
 
 ## Install
 
-The `ghcr.io/richardstevenson/talos-tang-kms:v0.2.0` image is a Talos **system extension** for Linux amd64 and arm64. Use the published image digest from the release for reproducible deployments. Include the extension in the initial boot media and the installed image, and retain it across upgrades. Use the Talos imager version matching the node. For example, the following builds an installer containing the extension:
+The `ghcr.io/richardstevenson/talos-tang-kms:v0.2.1` image is a Talos **system extension** for Linux amd64 and arm64. The release targets Talos v1.13.13 and v1.14.0 or later. Use the published image digest from the release for reproducible deployments. Include the extension in the initial boot media and the installed image, and retain it across upgrades. Use the Talos imager version matching the node. For example, the following builds an installer containing the extension:
 
 ```sh
 mkdir -p _out
-docker run --rm -v "$PWD/_out:/out" ghcr.io/siderolabs/imager:v1.14.7 installer \
-  --arch amd64 --system-extension-image ghcr.io/richardstevenson/talos-tang-kms:v0.2.0
+TALOS_VERSION=v1.13.13  # Set this to the version installed on the target.
+docker run --rm -v "$PWD/_out:/out" "ghcr.io/siderolabs/imager:$TALOS_VERSION" installer \
+  --arch amd64 --system-extension-image ghcr.io/richardstevenson/talos-tang-kms:v0.2.1
 ```
 
 Publish the generated installer to the registry from which your nodes install. Make the following two public kernel arguments available on **every boot**, including the installed system, using your platform's boot asset or bootloader configuration. Replace the URL and signing thumbprint with your site's values. Obtain the SHA-256 signing thumbprint independently from your Tang administrator, e.g. via `tang-show-keys` on the server.
@@ -35,7 +36,7 @@ encryption:
         endpoint: grpc://127.0.0.1:405
 ```
 
-For an already-encrypted volume, append a **free** slot to the existing keys list. Preserve every working slot until the new slot has been verified. Enabling encryption on a populated, unencrypted volume follows Talos's own migration procedure. [Talos extension services](https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/extension-services) · [Talos disk encryption](https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/storage-and-disk-management/disk-encryption)
+For an already-encrypted volume, append a **free** slot to the existing keys list. Preserve every working slot until the new slot has been verified. For an existing plaintext worker or control-plane node, follow [Migrate plaintext nodes](docs/migrating-plaintext-nodes.md). [Talos extension services](https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/extension-services) · [Talos disk encryption](https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/storage-and-disk-management/disk-encryption)
 
 ## What grants access
 

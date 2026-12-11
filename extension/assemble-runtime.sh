@@ -31,6 +31,8 @@ while IFS= read -r path; do
 done < /tmp/service-paths
 install -D -m 0644 /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/ca-certificates.crt"
 install -D -m 0644 /etc/ssl/openssl.cnf "$root/etc/ssl/openssl.cnf"
+# install -D creates searchable parents. Only the policy file takes mode 0444.
+install -D -m 0444 /curlrc "$root/usr/local/share/talos-tang-kms/curl/.curlrc"
 cd /
 find -L usr/share/doc -maxdepth 2 -name copyright -type f -exec cp --parents -t "$root" {} +
 
