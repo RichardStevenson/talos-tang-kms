@@ -23,7 +23,7 @@ Match serial/WWID, device, partition labels and volume status to the intended ma
 
 ## 2. Prepare boot assets and the full machine configuration
 
-1. Include the released extension from the [installation instructions](../README.md#install) in both the initial boot media and the installed image. Pin the release image digest and preserve the node's other extensions, drivers and platform overlay. Configure the matching custom installer in the node's full machine configuration under `machine.install.image`. Keep that installer and matching rescue media available outside this cluster.
+1. Include the released extension from the [installation instructions](../README.md#install) in both the initial boot media and the installed image. Pin the release image digest and preserve the node's other extensions, drivers and platform overlay. Set the matching custom installer in the node's full machine configuration using its existing install schema in step 3. Keep that installer and matching rescue media available outside this cluster.
 
 2. Obtain the SHA-256 **signing** thumbprint independently from the Tang administrator. Provide these public arguments on every boot, with your values:
 
@@ -45,7 +45,7 @@ Match serial/WWID, device, partition labels and volume status to the intended ma
 
    If they differ, reconcile the intended changes first. Preserve the originals. Copy the chosen full config to `node-input.yaml` (for example, `cp node-before.yaml node-input.yaml`). Retain all machine and cluster documents, API endpoint, cluster CAs and role. For a replacement, edit that copy for a unique hostname/IP and its actual disk. Reuse an old identity or IP only after its old machine is offline and its memberships are retired. [Machine configuration resource and YAML encoding](https://github.com/siderolabs/talos/blob/461066ef749fe216c89d950c457ff5349c951878/pkg/machinery/resources/config/machine_config.go#L18-L49)
 
-   Save the following as `install-image.yaml`, substituting **your custom installer** registry reference (prefer its digest). The GHCR extension image itself cannot install Talos.
+   Save **one** of the following patches as `install-image.yaml`, substituting **your custom installer** registry reference (prefer its digest). The GHCR extension image itself cannot install Talos. Match the patch to the install configuration already in `node-input.yaml`. For v1.13.13, or a v1.14 config that still uses `machine.install`, use:
 
    ```yaml
    machine:
@@ -53,7 +53,18 @@ Match serial/WWID, device, partition labels and volume status to the intended ma
        image: registry.example.org/talos/installer:v1.13.13-tang
    ```
 
-   For GRUB using a separate command line only, add `extraKernelArgs` as a sibling of `image` in this patch. Add the two site-specific arguments from step 2; keep other arguments in the base config. Remove stale duplicate Tang arguments from the input copy. For a UKI, build those values into the custom UKI instead. Set `INSTALLER` in your shell to the same registry reference as `image`. Render a plaintext configuration with the required installer and the rest of the node settings preserved:
+   For GRUB using a separate command line only, add `extraKernelArgs` as a sibling of `image` in this legacy patch. Add the two site-specific arguments from step 2; keep other arguments in the base config. Remove stale duplicate Tang arguments from the input copy. For a UKI, build those values into the custom UKI instead.
+
+   For a v1.14 configuration that already has `kind: UnattendedInstallConfig`, keep its existing `provisioning.diskSelector` and wipe policy. Build boot parameters into the UKI. Use the following installer-only patch. Talos rejects both install schemas in one config. [v1.14 install configuration](https://github.com/siderolabs/talos/blob/e3d06c54ff647f9d532478881b710e6d02f25853/pkg/machinery/config/types/runtime/unattended_install.go#L51-L96)
+
+   ```yaml
+   apiVersion: v1alpha1
+   kind: UnattendedInstallConfig
+   installer:
+     image: registry.example.org/talos/installer:v1.14.8-tang
+   ```
+
+   Set `INSTALLER` in your shell to the same registry reference as `image`. Render a plaintext configuration with the required installer and the rest of the node settings preserved:
 
    ```sh
    talosctl machineconfig patch node-input.yaml --patch @install-image.yaml -o base.yaml
@@ -130,7 +141,7 @@ Match serial/WWID, device, partition labels and volume status to the intended ma
 
 **The reset commands below destroy data. Choose exactly one case.** Proceed only after off-node backup and restore verification, draining workloads, confirming the target disk/labels, and verifying that you can provision the node again. A graceful reset also attempts to leave etcd on a control-plane node. Use an HA cluster with healthy quorum and a planned member rejoin, or choose replacement/disaster recovery. If etcd lives on a separate retained device, reconcile the old member's data and identity using the etcd replacement procedure before rejoining. Never run these as a rolling recipe on the only control-plane member. [Talos reset behavior and quorum](https://github.com/siderolabs/talos/blob/461066ef749fe216c89d950c457ff5349c951878/internal/app/machined/pkg/runtime/v1alpha1/v1alpha1_sequencer.go#L292-L337)
 
-First boot the custom image **with the current plaintext volumes**. After testing on a spare node, review and apply only the installer/boot changes from `base.yaml` on this node, then upgrade using that same custom installer. Preserve existing extensions, boot arguments, firmware trust and storage access. If the dry-run rejects the change, resolve the diff before proceeding.
+Boot from the installed system disk for a targeted reset. Boot from blank-install media with a whole-disk installation policy only when you intend to replace that entire disk. First boot the custom image **with the current plaintext volumes**. After testing on a spare node, review and apply only the installer/boot changes from `base.yaml` on this node, then upgrade using that same custom installer. Preserve existing extensions, boot arguments, firmware trust and storage access. If the dry-run rejects the change, resolve the diff before proceeding.
 
 ```sh
 talosctl -n "$NODE" apply-config --mode=no-reboot --dry-run -f base.yaml
