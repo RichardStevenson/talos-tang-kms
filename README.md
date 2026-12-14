@@ -13,7 +13,7 @@ A node-local Talos system extension for unattended LUKS2 unlock. It implements t
 | [service.py](talos_tang_kms/service.py) | Implement Seal and Unseal, enforce limits and translate errors into gRPC status codes. |
 | [tang.py](talos_tang_kms/tang.py) | Fetch a fresh signed advertisement, run Clevis and clean up its child processes. |
 | [policy.py](talos_tang_kms/policy.py) | Validate the configured endpoint, signing thumbprint and untrusted JWE metadata. |
-| [__main__.py](talos_tang_kms/__main__.py) | Read boot settings, bind IPv4 loopback and handle shutdown. |
+| [`__main__.py`](talos_tang_kms/__main__.py) | Read boot settings, bind IPv4 loopback and handle shutdown. |
 
 Clevis and José perform the cryptography. The two generated protobuf modules implement the [Talos wire contract](talos_tang_kms/kms.proto). Go is used only by the independent integration test client.
 

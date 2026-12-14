@@ -1,0 +1,138 @@
+{
+  "talos": "1.13.13, metal-amd64, BIOS, GRUB",
+  "network": "QEMU slirp, DHCP, genuine local Tang 15-2",
+  "image": {
+    "amd64_manifest": "sha256:c10325116e3d40997f28aeb172e9ab95be9f9f74b735e0198617a005fc6074e9",
+    "config": "sha256:882466b02068ed8b2a3f44daa4a699d1cf45c3c70e07b6a564f12ac5672d51dd",
+    "layers": [
+      "sha256:d4ce63c4febbb074b1c482f2d8dec518510be8f8c6df3a34d6ccd08bd430b0d3",
+      "sha256:90a313efbd234071c6a427d8c29bcb71285a00c3c3e0b1d970be0a649de3c8e4",
+      "sha256:cfb771b2f00fde06c5186544db82f7b613a23fccfe9118fa94635067e217272b"
+    ]
+  },
+  "enrollment_s": 132.026,
+  "denied_s": 60.2,
+  "denied_posts": 21,
+  "same_guest_recovered": true,
+  "post_restore_to_both_open_s": 24.645,
+  "sole_slot_per_volume": {
+    "STATE": [
+      "0"
+    ],
+    "EPHEMERAL": [
+      "0"
+    ]
+  },
+  "single_tokens": {
+    "STATE": {
+      "0": "sideroKMS"
+    },
+    "EPHEMERAL": {
+      "0": "sideroKMS"
+    }
+  },
+  "same_jwes_enrollment_and_recovery": {
+    "STATE": [
+      "ebc4a85092da08abbf3c85e2d27b5ece40d19951b3ff3e4ba0db38a2baeae12a"
+    ],
+    "EPHEMERAL": [
+      "cfeb1c7ee86742d4ef896a605c02272d127d7bcf5001d7567f7b361a3863f6e4"
+    ]
+  },
+  "bootstrap_config_withdrawn": true,
+  "guest_successful_requests": {
+    "enroll": {
+      "adv": 2,
+      "rec": 2
+    },
+    "cold": {
+      "adv": 0,
+      "rec": 2
+    }
+  },
+  "accepted_recovery_body_fields": [
+    "alg,crv,kty,x,y"
+  ],
+  "read_preexisting_go_jwes": {
+    "go_amd64_manifest": "sha256:b51578043d8b18d6cf056f7ceb2b64cc89103c2be1db21be4600d80f5e23e908",
+    "python_amd64_manifest": "sha256:c10325116e3d40997f28aeb172e9ab95be9f9f74b735e0198617a005fc6074e9",
+    "boot_partitions_replaced": [
+      "EFI",
+      "BOOT"
+    ],
+    "config_from": "state",
+    "old_jwe_sha256": {
+      "STATE": "94fae950a675c78981a011b894fcefe2326fab63b68ee14e2c89cd9eb2d237ec",
+      "EPHEMERAL": "7df0354efeb775f8556154c3681d63cacf3e6cc9b8af6a49205244b7a0b454ab"
+    },
+    "same_headers_after_recovery": true,
+    "wire_summary": [
+      [
+        "POST",
+        "/rec",
+        "200"
+      ],
+      [
+        "POST",
+        "/rec",
+        "200"
+      ]
+    ]
+  },
+  "rc_uppercase_scheme_go_disk": {
+    "go_amd64_manifest": "sha256:b51578043d8b18d6cf056f7ceb2b64cc89103c2be1db21be4600d80f5e23e908",
+    "python_amd64_manifest": "sha256:21a530f8ca66f27c8cf847a0f062b01a60e6cdf761e6a660caa2f7a07aa4aabc",
+    "boot_partitions_replaced": [
+      "EFI",
+      "BOOT"
+    ],
+    "config_from": "state",
+    "tang_cmdline_scheme": "HTTP://",
+    "old_jwe_sha256": {
+      "STATE": "94fae950a675c78981a011b894fcefe2326fab63b68ee14e2c89cd9eb2d237ec",
+      "EPHEMERAL": "7df0354efeb775f8556154c3681d63cacf3e6cc9b8af6a49205244b7a0b454ab"
+    },
+    "same_headers_after_recovery": true,
+    "wire_summary": [
+      [
+        "POST",
+        "/rec",
+        "200"
+      ],
+      [
+        "POST",
+        "/rec",
+        "200"
+      ]
+    ]
+  },
+  "tested_commit": "27030f7f4376130dbe5db8dc235a14cdd99e6540019079ef231b5b5b7fa3891e",
+  "repeat_with_uppercase_http": {
+    "go_amd64_manifest": "sha256:b51578043d8b18d6cf056f7ceb2b64cc89103c2be1db21be4600d80f5e23e908",
+    "python_amd64_manifest": "sha256:21a530f8ca66f27c8cf847a0f062b01a60e6cdf761e6a660caa2f7a07aa4aabc",
+    "boot_partitions_replaced": [
+      "EFI",
+      "BOOT"
+    ],
+    "config_from": "state",
+    "tang_cmdline_scheme": "HTTP://",
+    "old_jwe_sha256": {
+      "STATE": "94fae950a675c78981a011b894fcefe2326fab63b68ee14e2c89cd9eb2d237ec",
+      "EPHEMERAL": "7df0354efeb775f8556154c3681d63cacf3e6cc9b8af6a49205244b7a0b454ab"
+    },
+    "same_headers_after_recovery": true,
+    "wire_summary": [
+      [
+        "POST",
+        "/rec",
+        "200"
+      ],
+      [
+        "POST",
+        "/rec",
+        "200"
+      ]
+    ],
+    "tested_commit": "3204d158b831d4aad8f80ab158f76e5bf7310ccc4036086b9e1c764fc4986894"
+  }
+}
