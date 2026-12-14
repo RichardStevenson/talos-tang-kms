@@ -5,3 +5,10 @@
 /nodes.json
 *.key
 *.pem
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.egg-info/

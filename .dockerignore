@@ -1,9 +1,7 @@
 **
-!cmd
-!cmd/**
-!internal
-!internal/**
+!talos_tang_kms
+!talos_tang_kms/**
 !extension
 !extension/**
-!go.mod
-!go.sum
+**/__pycache__
+**/*.pyc

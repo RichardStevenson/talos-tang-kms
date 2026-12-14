@@ -23,7 +23,7 @@ Match serial/WWID, device, partition labels and volume status to the intended ma
 
 ## 2. Prepare boot assets and the full machine configuration
 
-1. Include the released extension from the [installation instructions](../README.md#install) in both the initial boot media and the installed image. Pin the release image digest and preserve the node's other extensions, drivers and platform overlay. Set the matching custom installer in the node's full machine configuration using its existing install schema in step 3. Keep that installer and matching rescue media available outside this cluster.
+1. Include the Python extension built using the [installation instructions](../README.md#install) in both the initial boot media and the installed image. Pin your Python image digest and preserve the node's other extensions, drivers and platform overlay. Set the matching custom installer in the node's full machine configuration using its existing install schema in step 3. Keep that installer and matching rescue media available outside this cluster.
 
 2. Obtain the SHA-256 **signing** thumbprint independently from the Tang administrator. Provide these public arguments on every boot, with your values:
 
@@ -138,6 +138,8 @@ Match serial/WWID, device, partition labels and volume status to the intended ma
 5. Verify workload availability and restore results before powering down and sanitizing the retired plaintext disk under your site's media policy. A filesystem format does not securely erase old data outside the new filesystem.
 
 ## 3B. Reuse the same host and erase selected volumes
+
+A selective reset clears filesystem signatures and can drop partition entries. Old plaintext can remain elsewhere on the medium. For confidential data, use clean replacement storage or your approved media sanitization process. Account for snapshots and backups separately.
 
 **The reset commands below destroy data. Choose exactly one case.** Proceed only after off-node backup and restore verification, draining workloads, confirming the target disk/labels, and verifying that you can provision the node again. A graceful reset also attempts to leave etcd on a control-plane node. Use an HA cluster with healthy quorum and a planned member rejoin, or choose replacement/disaster recovery. If etcd lives on a separate retained device, reconcile the old member's data and identity using the etcd replacement procedure before rejoining. Never run these as a rolling recipe on the only control-plane member. [Talos reset behavior and quorum](https://github.com/siderolabs/talos/blob/461066ef749fe216c89d950c457ff5349c951878/internal/app/machined/pkg/runtime/v1alpha1/v1alpha1_sequencer.go#L292-L337)
 

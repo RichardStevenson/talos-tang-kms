@@ -24,7 +24,7 @@ trap cleanup EXIT
 
 CGO_ENABLED=0 GOOS=linux go build -o "$tmp/smoke" ./integration/smoke
 docker build -f integration/Dockerfile.tang -t "$fixture" .
-docker network create "$name" >/dev/null
+docker network create --internal "$name" >/dev/null
 docker run -d --name "$primary" --network "$name" --network-alias tang "$fixture" >/dev/null
 docker run -d --name "$alternate" --network "$name" "$fixture" >/dev/null
 
@@ -52,7 +52,9 @@ start_adapter() {
 smoke() {
   local network=$1
   shift
+  # Stock Clevis needs Docker's private DNS even when the host injects proxy settings.
   docker run --rm --network "$network" --user 0:0 \
+    -e no_proxy=tang,127.0.0.1 -e NO_PROXY=tang,127.0.0.1 \
     --volume "$tmp:/fixture" --entrypoint /fixture/smoke "$fixture" "$@"
 }
 

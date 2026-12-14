@@ -11,7 +11,10 @@ container:
     - --inh-caps=-all,+net_bind_service
     - --ambient-caps=-all,+net_bind_service
     - --no-new-privs
-    - /usr/local/bin/talos-tang-kms
+    - /usr/bin/python3
+    - -IB
+    - -m
+    - talos_tang_kms
 # The system container runner mounts the host's network files. No machine
 # configuration, disk mount, Kubernetes service, or CRI dependency is needed.
 depends:

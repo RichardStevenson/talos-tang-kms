@@ -1,71 +1,77 @@
-# Talos Tang KMS
+# Talos Tang KMS · Python
 
-Use an existing Tang service for network-bound Talos disk encryption. This Talos system extension runs a small KMS adapter on each node at `grpc://127.0.0.1:405`. Talos generates the unlock secret. The adapter passes it to the distribution's Clevis Tang pin on the same machine and returns the standard compact Clevis JWE to Talos. At boot, Clevis recovers the secret locally with help from Tang. The adapter has no private wrapping key, key database or node enrolment list.
+A node-local Talos system extension for unattended LUKS2 unlock. It implements the same gRPC API and disk format as [Go v0.2.1](https://github.com/RichardStevenson/talos-tang-kms/tree/v0.2.1). This branch contains the Python port. The published v0.2.1 image still contains Go.
+
+**The secret stays on the node.** Talos generates 32 random bytes per slot and passes them over loopback. The adapter invokes the distribution’s Clevis Tang pin through a pipe. Tang only sees its normal advertisement request and blinded recovery exchange. The extension keeps no keyring, database, wrapping key or enrollment list.
+
+[Install](#install) · [Switch from Go](#switch-from-go-v021) · [Migrate plaintext nodes](docs/migrating-plaintext-nodes.md) · [Test results and reproduction](docs/testing.md)
+
+## Read the code
+
+| File | Responsibility |
+| --- | --- |
+| [service.py](talos_tang_kms/service.py) | Implement Seal and Unseal, enforce limits and translate errors into gRPC status codes. |
+| [tang.py](talos_tang_kms/tang.py) | Fetch a fresh signed advertisement, run Clevis and clean up its child processes. |
+| [policy.py](talos_tang_kms/policy.py) | Validate the configured endpoint, signing thumbprint and untrusted JWE metadata. |
+| [__main__.py](talos_tang_kms/__main__.py) | Read boot settings, bind IPv4 loopback and handle shutdown. |
+
+Clevis and José perform the cryptography. The two generated protobuf modules implement the [Talos wire contract](talos_tang_kms/kms.proto). Go is used only by the independent integration test client.
 
 ## Install
 
-The `ghcr.io/richardstevenson/talos-tang-kms:v0.2.1` image is a Talos **system extension** for Linux amd64 and arm64. The release targets Talos v1.13.13 and v1.14.0 or later. Use the published image digest from the release for reproducible deployments. Include the extension in the initial boot media and the installed image, and retain it across upgrades. Use the Talos imager version matching the node. For example, the following builds an installer containing the extension:
+1. Build the extension for your target architecture from this branch. The example uses an operator-controlled registry. Replace the example address. Record the resulting digest and use it to pin the image.
 
-```sh
-mkdir -p _out
-TALOS_VERSION=v1.13.13  # Set this to the version installed on the target.
-docker run --rm -v "$PWD/_out:/out" "ghcr.io/siderolabs/imager:$TALOS_VERSION" installer \
-  --arch amd64 --system-extension-image ghcr.io/richardstevenson/talos-tang-kms:v0.2.1
-```
+   ```sh
+   EXT=registry.example.org/talos/tang-python
+   docker buildx build --platform linux/amd64 --target extension \
+     --build-arg VERSION=python-dev -t "$EXT:python-dev" --push .
+   ```
 
-Publish the generated installer to the registry from which your nodes install. Make the following two public kernel arguments available on **every boot**, including the installed system, using your platform's boot asset or bootloader configuration. Replace the URL and signing thumbprint with your site's values. Obtain the SHA-256 signing thumbprint independently from your Tang administrator, e.g. via `tang-show-keys` on the server.
+2. Include the extension in your initial boot media, installed system and recovery media. Use the imager matching your Talos version. For an amd64 installer, set `EXT_REF` to the full extension reference including the digest.
 
-```text
-talos-tang-kms.url=http://tang.boot.example
-talos-tang-kms.thumbprint=<base64url-SHA-256-Tang-signing-thumbprint>
-```
+   ```sh
+   mkdir -p _out
+   docker run --rm -v "$PWD/_out:/out" ghcr.io/siderolabs/imager:v1.13.13 installer \
+     --arch amd64 --system-extension-image "${EXT_REF:?set a registry reference with digest}"
+   ```
 
-Use a stable Tang URL. The extension records it in the token and checks it on recovery. The URL and pin are public, but their integrity at enrolment matters. Protect the boot assets that supply them. With Secure Boot, include them in the signed boot configuration. For encrypted `STATE`, the network route and any DNS/certificate trust needed to reach Tang must already work before Talos can read its machine configuration from that volume. HTTPS uses the extension's CA bundle. HTTP with a trusted Tang signing pin supports native Tang on the boot network.
+3. Provide both public arguments on **every boot**. Get the SHA-256 signing thumbprint independently from your Tang administrator, for example using `tang-show-keys` on the server. Protect the integrity of these settings with your boot chain.
 
-For a fresh volume, add the local endpoint to the Talos volume configuration:
+   ```text
+   talos-tang-kms.url=http://tang.boot.example
+   talos-tang-kms.thumbprint=<unpadded-base64url-SHA256-signing-thumbprint>
+   ```
 
-```yaml
-apiVersion: v1alpha1
-kind: VolumeConfig
-name: STATE
-encryption:
-  provider: luks2
-  keys:
-    - slot: 0
-      kms:
-        endpoint: grpc://127.0.0.1:405
-```
+   For encrypted STATE, routing, DNS and any HTTPS trust must work before the machine configuration can be read. HTTPS uses the extension’s CA bundle. When testing outside Talos, `--tang-url` and `--tang-thumbprint` override the corresponding boot arguments.
 
-For an already-encrypted volume, append a **free** slot to the existing keys list. Preserve every working slot until the new slot has been verified. For an existing plaintext worker or control-plane node, follow [Migrate plaintext nodes](docs/migrating-plaintext-nodes.md). [Talos extension services](https://docs.siderolabs.com/talos/v1.14/build-and-extend-talos/custom-images-and-development/extension-services) · [Talos disk encryption](https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/storage-and-disk-management/disk-encryption)
+4. On a **fresh volume**, use the fixed local endpoint. Use another VolumeConfig document named EPHEMERAL to protect that volume too.
 
-## What grants access
+   ```yaml
+   apiVersion: v1alpha1
+   kind: VolumeConfig
+   name: STATE
+   encryption:
+     provider: luks2
+     keys:
+       - slot: 0
+         kms:
+           endpoint: grpc://127.0.0.1:405
+   ```
 
-Possession of the disk token and access to the corresponding Tang exchange key through the Tang service suffices for recovery. A disk taken off that network remains locked through this slot. A copied disk brought onto the trusted network can be unlocked there. The Talos node UUID supplies no extra authorization. Protect the network scope and Tang exchange-key history as you would for ordinary Clevis clients.
+   Back up populated plaintext volumes first. [The migration guide](docs/migrating-plaintext-nodes.md) explains replacement and selective reset. Applying the YAML alone cannot convert an existing filesystem.
 
-The passphrase crosses the local loopback connection and stays on the node. Processes with control of the host or privileged access to its network namespace are trusted. Reserve port 405 for the extension, keep it privileged, and avoid exposing the listener through forwarding, a Service or a host-network proxy. The adapter requires the configured Tang signing pin for enrolment, accepts only Tang bindings for its configured endpoint, rejects HTTP redirects, and bounds request size, runtime and concurrency. A boot-time Tang outage prevents this slot from unlocking on that boot.
+## Switch from Go v0.2.1
 
-Talos stores the JWE in the `sealedData` field of its own `sideroKMS` LUKS2 token. After decoding that field from base64, ordinary `clevis decrypt` can recover the original binary secret. Talos base64-encodes those bytes to form its LUKS keyslot passphrase. A generic `clevis luks unlock` does not discover Talos's token automatically. Volume configurations using additional Talos key derivation, such as `lockToState`, also need their Talos-side inputs.
+Start with a disposable copy of an encrypted node. Preserve the Talos KMS endpoint, slot numbers, Tang URL and original exchange keys. Replace the extension in the boot image, keeping exactly one adapter installed. Keep the known-good Go image for rollback. **No reset or new keyslot is needed for this switch.** Cold-boot the copy and verify the intended slot opened on every volume. Test a Tang outage and recovery before rollout.
 
-## Migrate from v0.1.x
+The token is still `sideroKMS`. Its base64-encoded `UserData.sealedData` holds an unchanged compact Clevis JWE. The recovered bytes are base64-encoded by Talos to form the LUKS passphrase. Generic `clevis luks unlock` does not discover this outer token. Additional Talos derivation such as `lockToState` still needs its original inputs.
 
-The v0.1.x remote KMS and its keyring remain necessary for slots and backups made with that version. Replacing the old server image with the extension does not convert them.
+Remote v0.1.x slots depend on their original server and keyring. Keep those available until separate slots have been enrolled and proved, including for backups. The experimental native `sideroTang` token uses a different wrapper.
 
-1. Keep the existing KMS, Tang exchange keys, keyring backups and an independently verified recovery path available.
-2. Install the new extension and boot arguments. Keep the old remote KMS endpoint on its original slot and append the loopback endpoint in a free slot. Let Talos enrol it and record the slot number.
-3. Cold-boot a copy of the volume on an isolated recovery machine, with Tang reachable and the old KMS unavailable. Verify that the Talos log reports the **new slot number** for the encrypted volume. A boot through another slot does not verify the migration.
-4. After verifying the new slot, retire the old slot on that volume. Preserve the old service version and backed-up keys for any offline disks, snapshots or header backups that still depend on them.
+## Security and operations
 
-For Tang key rotation, keep the old exchange key available while re-enrolling and verifying replacement slots. Updating the signing pin controls future enrolments. It does not rewrite disk tokens.
-
-## Build and test
-
-```sh
-go test -race ./...
-go vet ./...
-docker build --target runtime -t local/talos-tang-kms:test .
-./integration/roundtrip.sh local/talos-tang-kms:test
-docker build --target extension -t local/talos-tang-extension:test .
-bash tests/talos-boot/run.sh local/talos-tang-extension:test
-```
-
-The integration fixture exercises real Tang, stock Clevis and a file-backed LUKS2 volume. The boot test uses a disposable amd64 QEMU VM and needs a Linux host with Docker, QEMU, cryptsetup and privileged loop-device access. Pushing a version tag, or merging a release commit to main with the exact subject `Release vX.Y.Z`, publishes the multi-architecture extension after both test jobs pass. The GitHub release records its image digest and tags the tested commit.
+- A token plus access to the corresponding Tang exchange key through Tang permits recovery. A node UUID provides no additional authorization. Protect disk headers, backups and access to the Tang network.
+- The loopback RPC carries plaintext and has no client authentication. Treat processes with access to the host network namespace as trusted. Never forward port 405. The [service](extension/service.yaml) runs as UID/GID 65532 with only the low-port bind capability, and remains available for later volume operations.
+- The configured signer is checked during enrollment. Recovery accepts only the configured endpoint and embedded-advertisement Tang profile. Retain old exchange private keys until all old tokens and relevant backups have been retired. Changing a signing pin alone cannot rewrap them.
+- Each operation has an eight-second deadline. At most eight run concurrently, including at most six enrollments. The request secret must be exactly 32 bytes and the token at most 4 KiB. A Tang outage blocks this slot. No fallback is created. Retain a separately protected recovery plan.
+- Secrets travel to Clevis on stdin. Helper stderr is discarded and RPC errors contain no backend diagnostics. Python cannot guarantee deterministic erasure of immutable byte strings or gRPC buffers. Protect live memory and crash dumps.

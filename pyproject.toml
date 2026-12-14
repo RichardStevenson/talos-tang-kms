@@ -1,0 +1,24 @@
+[project]
+name = "talos-tang-kms"
+version = "0.0.0.dev0"
+description = "A node-local Clevis Tang adapter for the Talos KMS API"
+requires-python = ">=3.11"
+dependencies = ["grpcio==1.86.0", "protobuf>=4.21.12,<8"]
+
+[tool.setuptools]
+packages = ["talos_tang_kms"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.14,<1"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["*_pb2*.py", "tests/talos-boot"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]
