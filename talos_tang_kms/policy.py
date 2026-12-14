@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 
 def endpoint(value: str) -> str:
-    """Keep the configured spelling, including a path prefix, for existing tokens."""
+    """Match Go v0.2.1 by lowercasing the scheme and removing one trailing slash."""
     if not value.isascii() or any(c <= " " or c in "?#%\\\x7f" for c in value):
         raise ValueError("invalid character in Tang URL")
     url = urlsplit(value)
@@ -17,7 +17,7 @@ def endpoint(value: str) -> str:
     path = url.path.removesuffix("/")
     if path and any(part in {"", ".", ".."} for part in path.split("/")[1:]):
         raise ValueError("invalid Tang URL path")
-    return value.removesuffix("/")
+    return url.geturl().removesuffix("/")
 
 
 def _decode(field: bytes) -> bytes:

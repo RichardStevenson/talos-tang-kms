@@ -11,6 +11,10 @@ PIN = "A" * 43
 BOOT = f'talos-tang-kms.url="{URL}/" talos-tang-kms.thumbprint={PIN}'
 
 
+def test_go_url_normalization_preserves_host_and_path_case():
+    assert endpoint("HTTPS://Site.example/Keys/") == "https://Site.example/Keys"
+
+
 def test_boot_values_and_flag_precedence():
     line = f'x="ignore talos-tang-kms.url=wrong" {BOOT} -- talos-tang-kms.thumbprint=ignored'
     tang = boot_config(line)
